@@ -1,0 +1,18 @@
+# Binaries
+/pekoe
+/pekoe.exe
+/pekoe-*-*-*
+
+# Test binaries
+*.test
+test_bin/
+
+# Coverage
+*.out
+coverage.txt
+
+# Go
+vendor/
+
+# Logs
+*.log
