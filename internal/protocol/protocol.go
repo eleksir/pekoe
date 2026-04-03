@@ -192,7 +192,14 @@ func MakeBulk(data []byte) []byte {
 	if data == nil {
 		return []byte("$-1" + CRLF)
 	}
-	return []byte("$" + strconv.Itoa(len(data)) + CRLF + string(data) + CRLF)
+	// Build directly to avoid string conversion
+	b := make([]byte, 0, len(data)+len("$1000000000\r\n\r\n"))
+	b = append(b, '$')
+	b = strconv.AppendInt(b, int64(len(data)), 10)
+	b = append(b, CRLF...)
+	b = append(b, data...)
+	b = append(b, CRLF...)
+	return b
 }
 
 // MakeMultiBulk creates a RESP array from Value slices - used for pub/sub messages.

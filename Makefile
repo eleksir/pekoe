@@ -38,7 +38,7 @@ endif
 VERSION_STRING := $(_VERSION)
 
 # Build flags
-LDFLAGS := -s -w -X main.version=$(VERSION_STRING)
+LDFLAGS := -s -w -X main.version=$(VERSION_STRING) -X github.com/eleksir/pekoe/internal/server.Version=$(VERSION_STRING)
 
 .PHONY: all
 all: clean build

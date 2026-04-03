@@ -17,7 +17,8 @@ A lightweight, focused Pub/Sub message broker that provides core Redis pub/sub c
 5. **Graceful shutdown** - Signal handling for clean server termination (SIGINT, SIGTERM)
 6. **Log re-opening** - SIGUSR1 (Unix) or SIGHUP (Windows) for log rotation support
 7. **Case-insensitive commands** - Commands are case-insensitive per Redis specification
-8. **CLIENT command support** - Minimal CLIENT command for client library compatibility
+9. **INFO command** - Full Redis-compatible INFO output for client compatibility
+10. **Graceful shutdown timeout** - Configurable timeout to prevent server hanging on misbehaving clients
 
 ## Fundamental Rules
 
@@ -120,9 +121,12 @@ Test scenarios include:
 - Basic SUBSCRIBE/PUBLISH/UNSUBSCRIBE
 - Pattern PSUBSCRIBE/PUNSUBSCRIBE with wildcards
 - Multiple channel/pattern subscriptions
-- PUBSUB NUMSUB, CHANNELS, NUMPAT commands
+- PUBSUB NUMSUB, CHANNELS, NUMPAT, SHARDCHANNELS, SHARDNUMSUB commands
 - PING command (with and without message)
 - QUIT command
+- SELECT database switching (for client compatibility)
+- INFO server information (full Redis-compatible output)
+- CLIENT ID, SETNAME, GETNAME, LIST, INFO, KILL, PAUSE, UNPAUSE, REPLY commands
 - Binary-safe messages
 - Empty and long messages
 - Unicode content
@@ -137,9 +141,11 @@ Test scenarios include:
 - PSUBSCRIBE - Subscribe to patterns
 - PUNSUBSCRIBE - Unsubscribe from patterns
 - PUBLISH - Publish message to channel
-- PUBSUB - Pub/Sub introspection (NUMSUB, CHANNELS, NUMPAT, HELP)
+- PUBSUB - Pub/Sub introspection (NUMSUB, CHANNELS, NUMPAT, SHARDCHANNELS, SHARDNUMSUB, HELP)
 - PING - Health check
 - QUIT - Disconnect
+- SELECT - Switch database (for client compatibility, no-op in pekoe)
+- INFO - Server information
 - CLIENT - Connection introspection and control:
   - CLIENT ID - Return unique connection ID
   - CLIENT SETNAME/GETNAME - Connection naming
@@ -179,3 +185,19 @@ When `pid_file` is configured, pekoe will:
 - Log PID file events (created, removed, errors)
 
 The PID file is optional - if `pid_file` is empty, no PID file is created.
+
+## Graceful Shutdown Timeout
+
+When receiving shutdown signal (SIGINT/SIGTERM), pekoe waits for active connections to finish before exiting. The `shutdown_timeout` config option (default: 30 seconds) controls how long to wait:
+
+- If all connections close within the timeout, shutdown completes normally
+- If timeout expires, server exits forcefully (active connections are lost)
+
+Set to 0 to wait forever (not recommended - server may hang on misbehaving clients).
+
+## Run ID
+
+Each server instance generates a unique 40-character hexadecimal run ID on startup (like Redis). This ID is:
+- Displayed in INFO output as `run_id`
+- Useful for distinguishing between server restarts in logs
+- Generated using 160 bits of cryptographic randomness

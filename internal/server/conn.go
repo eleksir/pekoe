@@ -1,3 +1,5 @@
+// @tag server
+// @tag core
 package server
 
 import (
