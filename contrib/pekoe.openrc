@@ -1,7 +1,8 @@
 #!/sbin/openrc-run
 
 name="$SVCNAME"
-command="/var/lib/$SVCNAME/$SVCNAME" --config /var/lib/$SVCNAME/config.json
+command="/var/lib/$SVCNAME/$SVCNAME"
+command_args="--config /var/lib/$SVCNAME/config.json"
 supervisor="supervise-daemon"
 pidfile="/run/$SVCNAME/$SVCNAME.pid"
 command_user=nobody:nogroup

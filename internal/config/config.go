@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/eleksir/pekoe/internal/logger"
@@ -29,16 +30,27 @@ const (
 )
 
 type Config struct {
-	Bind            string `json:"bind"`
-	Port            int    `json:"port"`
-	MaxClients      int    `json:"max_clients"`
+	Bind       string `json:"bind"`
+	Port       int    `json:"port"`
+	MaxClients int    `json:"max_clients"`
+
+	// Listeners, when non-empty, replaces Bind/Port as the listen set: one
+	// entry per ip:port with its own client cap; the global max_clients is their
+	// sum (see GlobalMaxClients). Bind/Port remain the single-listener fallback.
+	Listeners []Listener `json:"listeners"`
+
 	ReadTimeout     int    `json:"read_timeout"`  // in seconds, 0 = no timeout
 	WriteTimeout    int    `json:"write_timeout"` // in seconds, 0 = no timeout
 	MaxMsgBytes     int    `json:"max_message_bytes"`
 	LogLevel        string `json:"log_level"`
 	LogFile         string `json:"log_file"`         // empty = stdout only
 	PidFile         string `json:"pid_file"`         // empty = no PID file
-	ShutdownTimeout int    `json:"shutdown_timeout"` // in seconds, 0 = wait forever (not recommended)
+	ShutdownTimeout int    `json:"shutdown_timeout"` // seconds; 0 = wait forever; Load seeds the 30 s default
+
+	// Path is the resolved config file the values were loaded from; empty
+	// when no file was used. Not serialized: it is runtime provenance for
+	// INFO config_file (ENV).
+	Path string `json:"-"`
 }
 
 // SetDefaults applies sensible defaults when config values are missing or invalid.
@@ -72,14 +84,44 @@ func (c *Config) SetDefaults() {
 	if c.PidFile == "" {
 		c.PidFile = DefaultPidFile
 	}
-	if c.ShutdownTimeout <= 0 {
+	if c.ShutdownTimeout < 0 {
 		c.ShutdownTimeout = DefaultShutdownTimeout
+	}
+	// Each listener defaults its own cap; the global cap is their sum, so an
+	// absent per-listener value must not contribute 0. The same pass fills the
+	// implicit auth username and the default encryption protocol.
+	for i := range c.Listeners {
+		if c.Listeners[i].MaxClients <= 0 {
+			c.Listeners[i].MaxClients = DefaultMaxClients
+		}
+		c.Listeners[i].applyDefaults()
 	}
 }
 
 // Validate checks that all configuration values are within acceptable bounds.
 // Returns an error if validation fails, which should prevent server startup.
 func (c *Config) Validate() error {
+	if len(c.Listeners) > 0 {
+		if err := c.validateListeners(); err != nil {
+			return err
+		}
+	} else if err := c.validateNetwork(); err != nil {
+		return err
+	}
+	if err := c.validateLimits(); err != nil {
+		return err
+	}
+	if err := c.validateLogging(); err != nil {
+		return err
+	}
+	if c.ShutdownTimeout < 0 {
+		return fmt.Errorf("shutdown_timeout must be non-negative")
+	}
+	return nil
+}
+
+// validateNetwork checks the bind address and port.
+func (c *Config) validateNetwork() error {
 	if c.Bind == "" {
 		return fmt.Errorf("bind address cannot be empty")
 	}
@@ -89,13 +131,22 @@ func (c *Config) Validate() error {
 	if c.Port <= 0 || c.Port > 65535 {
 		return fmt.Errorf("port must be between 1 and 65535")
 	}
+	return nil
+}
+
+// validateLimits checks the client/message limits.
+func (c *Config) validateLimits() error {
 	if c.MaxClients <= 0 {
 		return fmt.Errorf("max_clients must be positive")
 	}
 	if c.MaxMsgBytes <= 0 {
 		return fmt.Errorf("max_message_bytes must be positive")
 	}
-	// Validate log level against allowed values
+	return nil
+}
+
+// validateLogging checks the log level and the log-file directory.
+func (c *Config) validateLogging() error {
 	validLevels := map[string]bool{
 		"debug": true,
 		"info":  true,
@@ -105,16 +156,11 @@ func (c *Config) Validate() error {
 	if !validLevels[c.LogLevel] {
 		return fmt.Errorf("invalid log_level: %s (must be debug, info, warn, or error)", c.LogLevel)
 	}
-	// Validate log file directory is writable
 	if c.LogFile != "" {
 		dir := filepath.Dir(c.LogFile)
 		if err := testWriteDir(dir); err != nil {
 			return fmt.Errorf("log_file: %w", err)
 		}
-	}
-	// Validate shutdown timeout is non-negative
-	if c.ShutdownTimeout < 0 {
-		return fmt.Errorf("shutdown_timeout must be non-negative")
 	}
 	return nil
 }
@@ -164,13 +210,20 @@ func Load(path string) (*Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to read config file: %w", err)
 	}
-
-	var cfg Config
+	// Seed the documented defaults before decoding so an absent key keeps its
+	// default while an explicit 0 remains the documented "wait forever" value.
+	// Decoding over a zero Config would make an absent key indistinguishable
+	// from an explicit 0; SetDefaults alone cannot seed shutdown_timeout
+	// because its zero value is itself valid.
+	cfg := Config{ShutdownTimeout: DefaultShutdownTimeout}
+	cfg.SetDefaults()
 	if err := json.Unmarshal(data, &cfg); err != nil {
 		return nil, fmt.Errorf("failed to parse config file: %w", err)
 	}
+	// Record the resolved source file for INFO config_file.
+	cfg.Path = path
 
-	// Apply defaults before validation to ensure minimum viable config
+	// Repair invalid explicit values; valid values (including 0) are kept.
 	cfg.SetDefaults()
 
 	if err := cfg.Validate(); err != nil {
@@ -189,11 +242,13 @@ func Load(path string) (*Config, error) {
 }
 
 // Addr returns the bind address in host:port format for use in net.Listen.
-// IPv6 addresses are wrapped in brackets: [::]:6379.
+// IPv6 addresses are wrapped in brackets: [::]:6379. An IPv4-mapped IPv6
+// literal (for example ::ffff:0.0.0.0) also contains ':' and must be
+// bracketed even though its To4() is non-nil: without brackets the port
+// separator is ambiguous and the address cannot be parsed.
 func (c *Config) Addr() string {
-	ip := net.ParseIP(c.Bind)
-	if ip != nil && ip.To4() == nil {
-		// IPv6 address — wrap in brackets
+	if strings.Contains(c.Bind, ":") {
+		// IPv6 literal — wrap in brackets
 		return "[" + c.Bind + "]:" + strconv.Itoa(c.Port)
 	}
 	return c.Bind + ":" + strconv.Itoa(c.Port)

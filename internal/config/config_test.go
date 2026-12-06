@@ -366,6 +366,11 @@ func TestAddr(t *testing.T) {
 		{&Config{Bind: "::1", Port: 6379}, "[::1]:6379"},
 		{&Config{Bind: "2001:db8::1", Port: 8080}, "[2001:db8::1]:8080"},
 		{&Config{Bind: "fe80::1", Port: 6379}, "[fe80::1]:6379"},
+		// IPv4-mapped IPv6 literals: To4() is non-nil, but the text is an
+		// IPv6 literal and still needs brackets (fuzz corpus seed
+		// testdata/fuzz/FuzzAddr/f2b13d57e8cfae66).
+		{&Config{Bind: "0:0:0:0:0:ffff::", Port: 6288}, "[0:0:0:0:0:ffff::]:6288"},
+		{&Config{Bind: "::ffff:192.168.0.1", Port: 6379}, "[::ffff:192.168.0.1]:6379"},
 	}
 
 	for _, tt := range tests {

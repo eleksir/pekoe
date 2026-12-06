@@ -4,12 +4,10 @@ package server
 
 import (
 	"fmt"
-	"os"
-	"strconv"
+	"math"
 	"strings"
 	"time"
 
-	"github.com/eleksir/pekoe/internal/glob"
 	"github.com/eleksir/pekoe/internal/logger"
 	"github.com/eleksir/pekoe/internal/protocol"
 	"github.com/eleksir/pekoe/internal/pubsub"
@@ -17,24 +15,20 @@ import (
 
 // handleSubscribe processes SUBSCRIBE command.
 // SUBSCRIBE channel [channel ...] - Subscribe to one or more channels.
-// Returns immediately after subscription (doesn't block like PSUBSCRIBE).
+// The hub's ordered op adds the subscription and enqueues the ack as one
+// atomic step with respect to fan-out, so a message for the new subscription
+// never precedes its ack (target ordering rule; A4).
 func (s *Server) handleSubscribe(client *pubsub.Client, channels [][]byte, writer *ConnWriter) error {
 	if len(channels) == 0 {
 		writer.WriteError("ERR wrong number of arguments for 'subscribe' command")
 		return nil
 	}
 
-	// Subscribe to each channel specified
 	for _, ch := range channels {
 		channel := string(ch)
-		if s.hub.Subscribe(client, channel) {
-			logger.Debug("client=%s event=subscribe channel=%s", client.RemoteAddr(), channel)
-			// Send confirmation in format: ["subscribe", channel, count]
-			writer.WriteArray([]protocol.Value{
-				protocol.Bulk("subscribe"),
-				protocol.Bulk(channel),
-				protocol.Int(int64(client.SubsCount())),
-			})
+		newSub := s.hub.SubscribeOrdered(client, channel)
+		if newSub {
+			logger.Debug("client=%s event=subscribe channel=%s", client.RemoteAddr(), logValue(channel))
 		}
 	}
 	return nil
@@ -42,41 +36,31 @@ func (s *Server) handleSubscribe(client *pubsub.Client, channels [][]byte, write
 
 // handleUnsubscribe processes UNSUBSCRIBE command.
 // UNSUBSCRIBE [channel [channel ...]] - Unsubscribe from channels.
-// If no channels specified, unsubscribe from all.
+// If no channels specified, unsubscribe from all. Each named removal and its
+// ack are one atomic step with respect to fan-out (target ordering rule; A4).
 func (s *Server) handleUnsubscribe(client *pubsub.Client, channels [][]byte, writer *ConnWriter) error {
 	if len(channels) == 0 {
-		// Unsubscribe from all channels
 		chans := client.GetChannels()
 		if len(chans) == 0 {
-			// No subscriptions - send single unsubscribe message with -1 (Redis behavior)
-			writer.WriteArray([]protocol.Value{
-				protocol.Bulk("unsubscribe"),
-				protocol.Bulk("-1"),
-				protocol.Int(0),
+			// Redis emits one ack with a null target and the remaining total count.
+			// No registry mutation is involved, so there is no ordering hazard.
+			writer.WritePush([]protocol.Value{
+				protocol.NewBulkString("unsubscribe"),
+				protocol.NewNull(),
+				protocol.NewInt(int64(client.TotalSubscriptionCount())),
 			})
 			return nil
 		}
 		for _, ch := range chans {
-			s.hub.Unsubscribe(client, ch)
-			writer.WriteArray([]protocol.Value{
-				protocol.Bulk("unsubscribe"),
-				protocol.Bulk(ch),
-				protocol.Int(int64(client.SubsCount())),
-			})
+			s.hub.UnsubscribeOrdered(client, ch)
 		}
-	} else {
-		// Unsubscribe from specified channels - only send response if actually subscribed
-		for _, ch := range channels {
-			channel := string(ch)
-			removed := s.hub.Unsubscribe(client, channel)
-			if removed {
-				logger.Debug("client=%s event=unsubscribe channel=%s", client.RemoteAddr(), channel)
-				writer.WriteArray([]protocol.Value{
-					protocol.Bulk("unsubscribe"),
-					protocol.Bulk(channel),
-					protocol.Int(int64(client.SubsCount())),
-				})
-			}
+		return nil
+	}
+	for _, ch := range channels {
+		channel := string(ch)
+		removed := s.hub.UnsubscribeOrdered(client, channel)
+		if removed {
+			logger.Debug("client=%s event=unsubscribe channel=%s", client.RemoteAddr(), logValue(channel))
 		}
 	}
 	return nil
@@ -84,8 +68,11 @@ func (s *Server) handleUnsubscribe(client *pubsub.Client, channels [][]byte, wri
 
 // handlePublish processes PUBLISH command.
 // PUBLISH channel message - Publish a message to a channel.
-// Returns the number of subscribers who received the message.
-func (s *Server) handlePublish(args [][]byte, writer *ConnWriter) error {
+// The hub's ordered op snapshots deliveries, enqueues the publisher's ":n"
+// reply before its own push frames (PUB-020) and enqueues every delivery
+// frame as one atomic step, so one publish's frames per subscriber are
+// contiguous (target ordering rule; A4).
+func (s *Server) handlePublish(client *pubsub.Client, args [][]byte, writer *ConnWriter) error {
 	if len(args) != 2 {
 		writer.WriteError("ERR wrong number of arguments for 'publish' command")
 		return nil
@@ -93,13 +80,13 @@ func (s *Server) handlePublish(args [][]byte, writer *ConnWriter) error {
 
 	channel := string(args[0])
 	message := args[1]
-
-	regularCount := s.hub.Publish(channel, message)
-	patternCount := s.hub.PublishToPattern(channel, message)
-
-	totalCount := regularCount + patternCount
-	logger.Debug("event=publish channel=%s regular=%d pattern=%d", channel, regularCount, patternCount)
-	writer.WriteInt(int64(totalCount))
+	suppress := client != nil && client.ReplySuppressed()
+	receivers := s.hub.PublishOrdered(client, suppress, channel, message)
+	publishClient := ""
+	if client != nil {
+		publishClient = client.RemoteAddr()
+	}
+	logger.Debug("client=%s event=publish channel=%s receivers=%d", publishClient, logValue(channel), receivers)
 	return nil
 }
 
@@ -111,94 +98,102 @@ func (s *Server) handlePubsub(args [][]byte, writer *ConnWriter) error {
 		return nil
 	}
 
-	subcmd := strings.ToLower(string(args[0]))
+	subcmd := asciiLower(string(args[0]))
+	wrongArgs := func(sub string) {
+		writer.WriteError("ERR wrong number of arguments for 'pubsub|" + sub + "' command")
+	}
+	subcommandSyntax := func() {
+		writer.WriteError("ERR unknown subcommand or wrong number of arguments for '" + string(args[0]) + "'. Try PUBSUB HELP.")
+	}
+
 	switch subcmd {
 	case "numsub":
-		// PUBSUB NUMSUB [channel ...] - Get subscriber count for channels
-		if len(args) < 2 {
-			writer.WriteError("ERR wrong number of arguments for 'pubsub numsub' command")
-			return nil
-		}
-		// Build response: [[channel, count], ...]
+		// Bare NUMSUB is valid and replies an empty array.
 		channels := args[1:]
 		result := make([]protocol.Value, 0, len(channels)*2)
 		for _, ch := range channels {
 			channel := string(ch)
 			count := s.hub.ChannelCount(channel)
-			result = append(result, protocol.Bulk(ch), protocol.Int(int64(count)))
+			result = append(result, protocol.NewBulk(ch), protocol.NewInt(int64(count)))
 		}
 		writer.WriteArray(result)
 
 	case "channels":
-		// PUBSUB CHANNELS [pattern] - List active channels, optionally filtered
-		var pattern string
-		if len(args) > 1 {
-			pattern = string(args[1])
+		if len(args) > 2 {
+			subcommandSyntax()
+			return nil
 		}
-		channels := s.channelList(pattern)
+		var channels []string
+		if len(args) == 1 {
+			channels = s.hub.AllChannels()
+		} else {
+			channels = s.hub.ChannelList(string(args[1]))
+		}
 		result := make([]protocol.Value, 0, len(channels))
 		for _, ch := range channels {
-			if pattern == "" || glob.Match(pattern, ch) {
-				result = append(result, protocol.Bulk(ch))
-			}
+			result = append(result, protocol.NewBulkString(ch))
 		}
 		writer.WriteArray(result)
 
 	case "shardchannels":
-		// PUBSUB SHARDCHANNELS [pattern] - List active sharded channels
-		// Pekoe doesn't support sharded pubsub
-		writer.WriteError("ERR command not supported in current context")
+		if len(args) > 2 {
+			subcommandSyntax()
+			return nil
+		}
+		writer.WriteArray([]protocol.Value{})
 
 	case "shardnumsub":
-		// PUBSUB SHARDNUMSUB [shardchannel ...] - Get subscriber count for sharded channels
-		// Pekoe doesn't support sharded pubsub
-		writer.WriteError("ERR command not supported in current context")
-
-	case "numpat":
-		// PUBSUB NUMPAT - Count of unique pattern subscriptions
-		writer.WriteInt(int64(s.hub.PatternCount()))
-
-	case "help":
-		// PUBSUB HELP - Returns helpful text about pubsub subcommands
-		helpText := []string{
-			"PUBSUB <subcommand> [<argument> [<argument> ...]]>",
-			"  PUBSUB CHANNELS [pattern] - List active channels (optionally filtered by pattern)",
-			"  PUBSUB SHARDCHANNELS [pattern] - List active sharded channels (not supported)",
-			"  PUBSUB NUMSUB [channel ...] - Get subscriber count for channels",
-			"  PUBSUB SHARDNUMSUB [shardchannel ...] - Get subscriber count for sharded channels (not supported)",
-			"  PUBSUB NUMPAT - Get the number of pattern subscriptions",
-			"  PUBSUB HELP - Show this help message",
-		}
-		result := make([]protocol.Value, len(helpText))
-		for i, line := range helpText {
-			result[i] = protocol.Bulk(line)
+		channels := args[1:]
+		result := make([]protocol.Value, 0, len(channels)*2)
+		for _, ch := range channels {
+			result = append(result, protocol.NewBulk(ch), protocol.NewInt(0))
 		}
 		writer.WriteArray(result)
 
+	case "numpat":
+		if len(args) != 1 {
+			wrongArgs("numpat")
+			return nil
+		}
+		writer.WriteInt(int64(s.hub.PatternCount()))
+
+	case "help":
+		if len(args) != 1 {
+			wrongArgs("help")
+			return nil
+		}
+		writePubsubHelp(writer)
+
 	default:
-		writer.WriteError(fmt.Sprintf("ERR unknown pubsub subcommand '%s'", subcmd))
+		writer.WriteError("ERR unknown subcommand '" + truncate128(string(args[0])) + "'. Try PUBSUB HELP.")
 	}
 	return nil
 }
 
-// channelList returns all active channel names, optionally filtered by pattern.
-func (s *Server) channelList(pattern string) []string {
-	channels := s.hub.ChannelList(pattern)
-	if channels == nil {
-		return []string{}
-	}
-	return channels
-}
-
 // handlePing processes PING command.
-// PING [message] - Returns PONG or the optional message.
-// Redis returns simple string for message, not bulk string.
-func (s *Server) handlePing(args [][]byte, writer *ConnWriter) error {
-	if len(args) > 0 {
-		writer.WriteStatus(string(args[0]))
-	} else {
-		writer.WriteStatus("PONG")
+// PING [message] - returns PONG, the message as a bulk, or the RESP2 pub/sub
+// array form ["pong", message-or-empty].
+func (s *Server) handlePing(client *pubsub.Client, args [][]byte, writer *ConnWriter) error {
+	if len(args) > 1 {
+		writer.WriteError("ERR wrong number of arguments for 'ping' command")
+		return nil
 	}
+	if client != nil && client.IsPubsub() && client.Resp() == 2 {
+		msg := []byte{}
+		if len(args) == 1 {
+			msg = args[0]
+		}
+		writer.WriteArray([]protocol.Value{
+			protocol.NewBulkString("pong"),
+			protocol.NewBulk(msg),
+		})
+		return nil
+	}
+	if len(args) == 1 {
+		writer.WriteBulk(args[0])
+		return nil
+	}
+	writer.WriteStatus("PONG")
 	return nil
 }
 
@@ -218,393 +213,616 @@ func (s *Server) handleClient(client *pubsub.Client, args [][]byte, writer *Conn
 		return nil
 	}
 
-	subcmd := strings.ToLower(string(args[0]))
+	subcmd := asciiLower(string(args[0]))
+	wrongArgs := func(sub string) {
+		writer.WriteError("ERR wrong number of arguments for 'client|" + sub + "' command")
+	}
+	syntaxError := func() { writer.WriteError("ERR syntax error") }
+	onOff := func(sub string) (bool, bool) {
+		if len(args) != 2 {
+			wrongArgs(sub)
+			return false, false
+		}
+		switch token(args[1]) {
+		case "on":
+			return true, true
+		case "off":
+			return false, true
+		default:
+			syntaxError()
+			return false, false
+		}
+	}
+
 	switch subcmd {
 	case "id":
-		// CLIENT ID - return the connection ID
-		//nolint: gosec // client ID is sequential, overflow is theoretical
-		writer.WriteInt(int64(client.ID()))
+		if len(args) != 1 {
+			wrongArgs("id")
+			return nil
+		}
+		// Client IDs are sequential and never approach MaxInt64.
+		writer.WriteInt(saturatingInt64(client.ID()))
 
 	case "setname":
-		// CLIENT SETNAME connection-name
-		if len(args) < 2 {
-			writer.WriteError("ERR wrong number of arguments for 'client setname' command")
+		if len(args) != 2 {
+			wrongArgs("setname")
 			return nil
 		}
 		name := string(args[1])
-		// Validate name - must be printable characters and no spaces
+		// Redis allows an empty name (clears the name) and has no length cap.
 		if !isValidClientName(name) {
-			writer.WriteError("ERR Client names cannot contain spaces, null characters or names longer than 255 characters")
+			writer.WriteError("ERR Client names cannot contain spaces, newlines or special characters.")
 			return nil
 		}
 		client.SetName(name)
 		writer.WriteStatus("OK")
 
 	case "getname":
-		// CLIENT GETNAME - return the connection name
+		if len(args) != 1 {
+			wrongArgs("getname")
+			return nil
+		}
 		name := client.GetName()
 		if name == "" {
-			writer.WriteBulk(nil)
+			writer.WriteNull()
 		} else {
 			writer.WriteBulk([]byte(name))
 		}
 
 	case "list":
-		// CLIENT LIST [TYPE normal|master|slave|pubsub] [ID min-id max-id]
-		// For pekoe, we only support pubsub clients
-		clientList := s.buildClientList(args[1:])
-		writer.WriteBulk([]byte(clientList))
+		clientList, errMsg := s.buildClientList(args[1:])
+		if errMsg != "" {
+			writer.WriteError(errMsg)
+			return nil
+		}
+		writer.WriteVerbatim([]byte(clientList), "txt")
 
 	case "info":
-		// CLIENT INFO - return information about the client
-		writer.WriteBulk([]byte(client.InfoString()))
+		if len(args) != 1 {
+			wrongArgs("info")
+			return nil
+		}
+		// Redis CLIENT INFO ends with a newline; CLIENT LIST uses the same line
+		// format but its own line terminator.
+		writer.WriteVerbatim([]byte(client.InfoString()+"\n"), "txt")
 
 	case "kill":
-		// CLIENT KILL [ID min-id max-id] [ADDR ip:port] [LADDR ip:port] [TYPE normal|master|slave|pubsub] [USER username] [SKIPME yes|no]
-		count, err := s.handleClientKill(client, args[1:])
+		if len(args) < 2 {
+			wrongArgs("kill")
+			return nil
+		}
+		filters := args[1:]
+		count, err := s.handleClientKill(client, filters)
 		if err != nil {
 			writer.WriteError(err.Error())
 			return nil
 		}
-		writer.WriteInt(int64(count))
+		if len(filters) == 1 {
+			writer.WriteStatus("OK")
+		} else {
+			writer.WriteInt(int64(count))
+		}
 
 	case "pause":
-		// CLIENT PAUSE timeout [WRITE|ALL]
-		// Acknowledge but don't actually implement - pubsub doesn't need this
+		if len(args) < 2 {
+			wrongArgs("pause")
+			return nil
+		}
+		if len(args) > 3 {
+			writer.WriteError("ERR unknown subcommand or wrong number of arguments for '" + truncate128(string(args[0])) + "'. Try CLIENT HELP.")
+			return nil
+		}
+		pauseAll := true
+		if len(args) == 3 {
+			switch token(args[2]) {
+			case "write":
+				pauseAll = false
+			case "all":
+				pauseAll = true
+			default:
+				writer.WriteError("ERR CLIENT PAUSE mode must be WRITE or ALL")
+				return nil
+			}
+		}
+		ms, ok := parseStrictInt64(args[1])
+		if !ok {
+			writer.WriteError("ERR timeout is not an integer or out of range")
+			return nil
+		}
+		if ms < 0 {
+			writer.WriteError("ERR timeout is negative")
+			return nil
+		}
+		// A14: C rejects only a deadline that overflows the int64-millisecond
+		// `now + tval` arithmetic (timeout.c:173-177); anything smaller is
+		// accepted, even when it exceeds time.Duration's ~292-year range —
+		// the internal deadline is saturated instead.
+		if ms > math.MaxInt64-time.Now().UnixMilli() {
+			writer.WriteError("ERR timeout is out of range")
+			return nil
+		}
+		var d time.Duration
+		if ms > maxClientPauseMillis {
+			// Saturate: the millisecond deadline fits C's arithmetic but
+			// exceeds time.Duration's range; the pause is effectively eternal.
+			d = time.Duration(math.MaxInt64)
+		} else {
+			d = time.Duration(ms) * time.Millisecond
+		}
+		s.pauseClients(d, pauseAll)
 		writer.WriteStatus("OK")
 
 	case "unpause":
-		// CLIENT UNPAUSE
+		if len(args) != 1 {
+			wrongArgs("unpause")
+			return nil
+		}
+		s.unpauseClients()
 		writer.WriteStatus("OK")
 
 	case "reply":
 		// CLIENT REPLY ON|OFF|SKIP
-		if len(args) < 2 {
-			writer.WriteError("ERR wrong number of arguments for 'client reply' command")
+		if len(args) != 2 {
+			wrongArgs("reply")
 			return nil
 		}
-		mode := strings.ToUpper(string(args[1]))
-		switch mode {
-		case "ON":
+		switch token(args[1]) {
+		case "on":
 			client.SetReplyMode(pubsub.ReplyOn)
 			writer.WriteStatus("OK")
-		case "OFF":
+		case "off":
 			client.SetReplyMode(pubsub.ReplyOff)
-			// Don't send reply when setting to OFF
-			_ = writer.Flush()
-		case "SKIP":
+		case "skip":
 			client.SetReplyMode(pubsub.ReplySkip)
-			// Send one skip reply, then next will be skipped
-			writer.WriteStatus("OK")
 		default:
-			writer.WriteError("ERR wrong argument for 'client reply' command")
+			syntaxError()
 		}
 
 	case "tracking":
-		// CLIENT TRACKING ON/OFF [REDIRECT client-id] [PREFIX prefix ...] [BCAST] [OPTIN] [OPTOUT] [NOLOOP]
-		// Acknowledge but don't implement - pekoe is pub/sub only
+		if len(args) < 2 {
+			wrongArgs("tracking")
+			return nil
+		}
+		mode := token(args[1])
+		if msg, ok := s.applyClientTracking(client, mode, args[2:]); !ok {
+			writer.WriteError("ERR " + msg)
+			return nil
+		}
 		writer.WriteStatus("OK")
 
 	case "no-evict":
-		// CLIENT NO-EVICT ON|OFF
+		on, ok := onOff("no-evict")
+		if !ok {
+			return nil
+		}
+		client.SetNoEvict(on)
 		writer.WriteStatus("OK")
 
 	case "no-touch":
-		// CLIENT NO-TOUCH ON|OFF
+		on, ok := onOff("no-touch")
+		if !ok {
+			return nil
+		}
+		client.SetNoTouch(on)
 		writer.WriteStatus("OK")
 
 	case "caching":
-		// CLIENT CACHING YES|NO
+		if len(args) != 2 {
+			wrongArgs("caching")
+			return nil
+		}
+		st := client.Tracking()
+		if !st.Enabled {
+			writer.WriteError("ERR CLIENT CACHING can be called only when the client is in tracking mode with OPTIN or OPTOUT mode enabled")
+			return nil
+		}
+		switch token(args[1]) {
+		case "yes":
+			if !st.Optin {
+				writer.WriteError("ERR CLIENT CACHING YES is only valid when tracking is enabled in OPTIN mode.")
+				return nil
+			}
+		case "no":
+			if !st.Optout {
+				writer.WriteError("ERR CLIENT CACHING NO is only valid when tracking is enabled in OPTOUT mode.")
+				return nil
+			}
+		default:
+			syntaxError()
+			return nil
+		}
+		st.Caching = true
+		client.SetTracking(st)
 		writer.WriteStatus("OK")
 
+	case "getredir":
+		if len(args) != 1 {
+			wrongArgs("getredir")
+			return nil
+		}
+		st := client.Tracking()
+		if st.Enabled {
+			writer.WriteInt(st.Redirect)
+		} else {
+			writer.WriteInt(-1)
+		}
+
+	case "trackinginfo":
+		if len(args) != 1 {
+			wrongArgs("trackinginfo")
+			return nil
+		}
+		writeClientTrackingInfo(client, writer)
+
+	case "setinfo":
+		if len(args) != 3 {
+			wrongArgs("setinfo")
+			return nil
+		}
+		attr := token(args[1])
+		if attr != "lib-name" && attr != "lib-ver" {
+			writer.WriteError("ERR Unrecognized option '" + truncateAtNUL(string(args[1])) + "'")
+			return nil
+		}
+		val := string(args[2])
+		if !isValidClientAttr(val) {
+			writer.WriteError("ERR " + truncateAtNUL(string(args[1])) + " cannot contain spaces, newlines or special characters.")
+			return nil
+		}
+		if attr == "lib-name" {
+			client.SetLibName(val)
+		} else {
+			client.SetLibVer(val)
+		}
+		writer.WriteStatus("OK")
+
+	case "unblock":
+		if len(args) < 2 {
+			wrongArgs("unblock")
+			return nil
+		}
+		if len(args) > 3 {
+			writer.WriteError("ERR unknown subcommand or wrong number of arguments for '" + truncate128(string(args[0])) + "'. Try CLIENT HELP.")
+			return nil
+		}
+		if len(args) == 3 {
+			reason := token(args[2])
+			if reason != "timeout" && reason != "error" {
+				writer.WriteError("ERR CLIENT UNBLOCK reason should be TIMEOUT or ERROR")
+				return nil
+			}
+		}
+		if _, ok := parseStrictInt64(args[1]); !ok {
+			writer.WriteError("ERR value is not an integer or out of range")
+			return nil
+		}
+		// pekoe never blocks clients on keyspace operations.
+		writer.WriteInt(0)
+
+	case "help":
+		if len(args) != 1 {
+			wrongArgs("help")
+			return nil
+		}
+		writeClientHelp(writer)
+
 	default:
-		// Unknown client subcommand
-		writer.WriteError(fmt.Sprintf("ERR Unknown subcommand or wrong number of arguments for '%s'. Try CLIENT HELP.", subcmd))
+		writer.WriteError("ERR unknown subcommand '" + truncate128(string(args[0])) + "'. Try CLIENT HELP.")
 	}
 	return nil
 }
 
-// isValidClientName checks if a client name is valid per Redis spec
+// isValidClientName checks a CLIENT SETNAME value. Redis allows an empty name
+// (which clears the current name) and validates every byte in [0x21..0x7e];
+// there is no length cap.
 func isValidClientName(name string) bool {
-	if len(name) == 0 || len(name) > 255 {
-		return false
+	return isValidClientAttr(name)
+}
+
+// isValidClientAttr implements Redis validateClientAttr: every byte must be
+// printable ASCII excluding space ([!..~]); the empty string is valid. C walks
+// a NUL-terminated string, so validation stops at the first NUL and bytes
+// after it are stored unvalidated — the SPEC pins that quirk as normative
+// (client-setname.md:36-41, B7).
+func isValidClientAttr(value string) bool {
+	if i := strings.IndexByte(value, 0); i >= 0 {
+		value = value[:i]
 	}
-	for _, c := range name {
-		if c < 32 || c > 126 || c == ' ' {
+	for i := 0; i < len(value); i++ {
+		if value[i] < '!' || value[i] > '~' {
 			return false
 		}
 	}
 	return true
 }
 
-// buildClientList builds CLIENT LIST response for all or filtered clients
-func (s *Server) buildClientList(args [][]byte) string {
+// buildClientList implements CLIENT LIST [TYPE type] [ID id ...].
+// It returns the bulk payload and a Redis error message (empty on success).
+func (s *Server) buildClientList(args [][]byte) (string, string) {
 	clients := s.hub.GetAllClients()
-
-	// Parse optional filter arguments
-	var filterType string
-	for i := 0; i < len(args); i++ {
-		arg := strings.ToLower(string(args[i]))
-		if arg == "type" && i+1 < len(args) {
-			filterType = strings.ToLower(string(args[i+1]))
-			i++
-		}
+	if len(args) == 0 {
+		return clientListAll(clients), ""
 	}
-
-	var result string
-	for _, c := range clients {
-		// For pekoe, all clients are "pubsub" type
-		if filterType != "" && filterType != "pubsub" {
-			continue
-		}
-		result += c.ListString() + "\n"
+	switch token(args[0]) {
+	case "type":
+		return clientListByType(clients, args)
+	case "id":
+		return clientListByID(s.hub, args)
+	default:
+		return "", "ERR syntax error"
 	}
-	return result
 }
 
-// handleClientKill handles CLIENT KILL subcommand
+// clientListAll renders one line per client.
+func clientListAll(clients []*pubsub.Client) string {
+	var b strings.Builder
+	for _, c := range clients {
+		b.WriteString(c.ListString())
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
+// clientListByType filters the list by CLIENT LIST TYPE type.
+func clientListByType(clients []*pubsub.Client, args [][]byte) (string, string) {
+	if len(args) != 2 {
+		return "", "ERR syntax error"
+	}
+	wantPubsub, ok, none := clientTypeFilter(token(args[1]))
+	if !ok {
+		return "", "ERR Unknown client type '" + truncateAtNUL(string(args[1])) + "'"
+	}
+	if none {
+		// pekoe has no replica/master clients; valid type, no matches.
+		return "", ""
+	}
+	var b strings.Builder
+	for _, c := range clients {
+		if c.IsPubsub() == wantPubsub {
+			b.WriteString(c.ListString())
+			b.WriteByte('\n')
+		}
+	}
+	return b.String(), ""
+}
+
+// clientTypeFilter maps a CLIENT LIST TYPE name to the pubsub predicate:
+// ok is false for an unknown name and none for a valid type pekoe never has.
+func clientTypeFilter(typeName string) (wantPubsub, ok, none bool) {
+	switch typeName {
+	case "normal":
+		return false, true, false
+	case "pubsub":
+		return true, true, false
+	case "master", "slave", "replica":
+		return false, true, true
+	default:
+		return false, false, false
+	}
+}
+
+// clientListByID filters the list by the CLIENT LIST ID id ... arguments.
+// Unknown ids are skipped without an error, and a non-positive id matches no
+// client: C's lookupClientByID takes a uint64, so a negative parsed id
+// converts to a huge value (C8-K2).
+func clientListByID(hub pubsubHub, args [][]byte) (string, string) {
+	if len(args) < 2 {
+		return "", "ERR syntax error"
+	}
+	var b strings.Builder
+	for _, raw := range args[1:] {
+		id, ok := parseStrictInt64(raw)
+		if !ok {
+			return "", "ERR Invalid client ID"
+		}
+		if id <= 0 {
+			continue
+		}
+		c := hub.GetClient(uint64(id))
+		if c == nil {
+			continue
+		}
+		b.WriteString(c.ListString())
+		b.WriteByte('\n')
+	}
+	return b.String(), ""
+}
+
+// handleClientKill implements CLIENT KILL in both forms:
+//
+//	CLIENT KILL <ip:port>                       (old form, +OK / No such client)
+//	CLIENT KILL <option> <value> [<option> ...] (new form, :count)
+//
+// Filters are ANDed. MAXAGE is in seconds and kills clients whose age is
+// greater than or equal to the threshold. The issuing client is skipped by
+// default in the new form and may be killed in the old form; a self-kill is
+// deferred until after the reply is flushed.
 // nolint: cyclop
 func (s *Server) handleClientKill(currentClient *pubsub.Client, args [][]byte) (int, error) {
-	clients := s.hub.GetAllClients()
-	killed := 0
+	if len(args) == 0 {
+		return 0, fmt.Errorf("ERR wrong number of arguments for 'client|kill' command")
+	}
 
-	// Parse arguments
+	oldForm := len(args) == 1
+	skipMe := !oldForm
 	var killID uint64
-	var killIDMin uint64
-	var killIDMax uint64
-	var killAddr string
-	var skipMe = true
-	var maxAgeMs int64
+	var killAddr, killLaddr string
+	var hasAddr, hasLaddr bool
+	var killType string
+	var killUser string
+	var maxAge int64
 
-	for i := 0; i < len(args); i++ {
-		arg := strings.ToUpper(string(args[i]))
-		switch arg {
-		case "ID":
-			if i+2 < len(args) {
-				// ID min max format - kill all IDs in range
-				if _, err := fmt.Sscanf(string(args[i+1]), "%d", &killIDMin); err != nil {
-					return 0, fmt.Errorf("invalid client ID: %s", args[i+1])
-				}
-				if _, err := fmt.Sscanf(string(args[i+2]), "%d", &killIDMax); err != nil {
-					return 0, fmt.Errorf("invalid client ID: %s", args[i+2])
-				}
-				i += 2
-			} else if i+1 < len(args) {
-				// Single ID
-				if _, err := fmt.Sscanf(string(args[i+1]), "%d", &killID); err != nil {
-					return 0, fmt.Errorf("invalid client ID: %s", args[i+1])
-				}
-				i++
+	if oldForm {
+		// C compares the old-form address with strcmp (networking.c:4533,4604),
+		// so an embedded NUL ends the filter value.
+		killAddr = truncateAtNUL(string(args[0]))
+		hasAddr = true
+	} else {
+		// Parse pairs left to right so `ID ID 5` reports the ID value error (R64).
+		for i := 0; i < len(args); i += 2 {
+			if i+1 >= len(args) {
+				return 0, fmt.Errorf("ERR syntax error")
 			}
-		case "ADDR":
-			if i+1 < len(args) {
-				killAddr = string(args[i+1])
-				i++
-			}
-		case "LADDR":
-			// LADDR not fully supported, just skip
-			if i+1 < len(args) {
-				i++
-			}
-		case "SKIPME":
-			if i+1 < len(args) {
-				skipMe = strings.ToUpper(string(args[i+1])) == "YES"
-				i++
-			}
-		case "MAXAGE":
-			if i+1 < len(args) {
-				if _, err := fmt.Sscanf(string(args[i+1]), "%d", &maxAgeMs); err != nil {
-					return 0, fmt.Errorf("invalid maxage: %s", args[i+1])
+			opt := token(args[i])
+			val := string(args[i+1])
+			valToken := token(args[i+1])
+			switch opt {
+			case "id":
+				id, ok := parseStrictInt64(args[i+1])
+				if !ok || id <= 0 {
+					return 0, fmt.Errorf("ERR client-id should be greater than 0")
 				}
-				if maxAgeMs <= 0 {
-					return 0, fmt.Errorf("maxage must be greater than 0")
+				killID = uint64(id)
+			case "maxage":
+				n, ok := parseStrictInt64(args[i+1])
+				if !ok {
+					return 0, fmt.Errorf("ERR maxage is not an integer or out of range")
 				}
-				i++
-			}
-		case "TYPE":
-			// TYPE filter handled separately in handleClient
-			if i+1 < len(args) {
-				i++
+				if n <= 0 {
+					return 0, fmt.Errorf("ERR maxage should be greater than 0")
+				}
+				maxAge = n
+			case "type":
+				switch valToken {
+				case "normal", "master", "slave", "replica", "pubsub":
+					killType = valToken
+				default:
+					return 0, fmt.Errorf("ERR Unknown client type '%s'", truncateAtNUL(val))
+				}
+			case "addr":
+				// ADDR/LADDR are compared with C strcmp (networking.c:4604-4605):
+				// the filter value stops at an embedded NUL.
+				killAddr = truncateAtNUL(val)
+				hasAddr = true
+			case "laddr":
+				killLaddr = truncateAtNUL(val)
+				hasLaddr = true
+			case "user":
+				if val != "default" {
+					return 0, fmt.Errorf("ERR No such user '%s'", truncateAtNUL(val))
+				}
+				killUser = val
+			case "skipme":
+				switch valToken {
+				case "yes":
+					skipMe = true
+				case "no":
+					skipMe = false
+				default:
+					return 0, fmt.Errorf("ERR syntax error")
+				}
+			default:
+				return 0, fmt.Errorf("ERR syntax error")
 			}
 		}
 	}
 
 	now := time.Now()
-	for _, c := range clients {
-		// Skip current client if requested
-		if skipMe && c.ID() == currentClient.ID() {
+	killed := 0
+	for _, c := range s.hub.GetAllClients() {
+		if skipMe && currentClient != nil && c.ID() == currentClient.ID() {
 			continue
 		}
-
-		shouldKill := false
-
-		// Check ID (single or range)
-		if killID > 0 {
-			shouldKill = c.ID() == killID
-		} else if killIDMin > 0 || killIDMax > 0 {
-			id := c.ID()
-			if killIDMin > 0 && id < killIDMin {
-				shouldKill = false
-			} else if killIDMax > 0 && id > killIDMax {
-				shouldKill = false
-			} else {
-				shouldKill = true
+		// An explicitly supplied empty ADDR/LADDR is a real filter value:
+		// Redis compares it against a non-empty peer/local id, so it matches
+		// nobody. Only an absent filter is a wildcard.
+		if hasAddr && c.RemoteAddr() != killAddr {
+			continue
+		}
+		if hasLaddr && c.LocalAddr() != killLaddr {
+			continue
+		}
+		if killID != 0 && c.ID() != killID {
+			continue
+		}
+		if killUser != "" && killUser != "default" {
+			continue
+		}
+		if killType != "" && !clientMatchesType(c, killType) {
+			continue
+		}
+		if maxAge > 0 {
+			age := int64(now.Sub(c.CreatedAt()).Seconds())
+			if age < maxAge {
+				continue
 			}
 		}
 
-		// Check ADDR
-		if !shouldKill && killAddr != "" {
-			shouldKill = c.RemoteAddr() == killAddr
-		}
-
-		// Check MAXAGE - kill clients that have been connected longer than maxAge
-		if shouldKill && maxAgeMs > 0 {
-			age := now.Sub(c.CreatedAt()).Milliseconds()
-			shouldKill = age <= maxAgeMs
-		}
-
-		if shouldKill {
-			// Unsubscribe and close
-			s.hub.UnsubscribeAll(c)
+		if currentClient != nil && c.ID() == currentClient.ID() {
+			c.MarkCloseAfterReply()
+		} else {
+			// UnregisterClient removes the victim from the registry and from
+			// every channel/pattern registry (and clears its own sets) in one
+			// hub-lock step. A separate UnsubscribeAll before it left a window in
+			// which the still-registered victim's in-flight SUBSCRIBE could
+			// re-register and receive a frame (C8-K8). C frees the victim
+			// synchronously (networking.c:4612-4618).
 			s.hub.UnregisterClient(c)
-			_ = c.Close()
-			killed++
+			_ = c.CloseNow()
 		}
+		killed++
 	}
 
-	// For single ID/ADDR that wasn't found, Redis returns error
-	if killed == 0 && (killID > 0 || killAddr != "") {
-		return 0, fmt.Errorf("No such client")
+	if oldForm && killed == 0 {
+		return 0, fmt.Errorf("ERR No such client")
 	}
-
 	return killed, nil
+}
+
+// clientMatchesType maps a CLIENT KILL/LIST TYPE name to a connection.
+// pekoe only has normal and pubsub connections.
+func clientMatchesType(c *pubsub.Client, typeName string) bool {
+	switch typeName {
+	case "normal":
+		return !c.IsPubsub()
+	case "pubsub":
+		return c.IsPubsub()
+	default:
+		return false // master/slave/replica do not exist in pekoe
+	}
 }
 
 // handleSelect processes SELECT command.
 // SELECT db - Switch to a different database (0-15).
 // For pekoe (pubsub-only), this only tracks the selected DB for client compatibility.
-// Redis default max DB is 16 (0-15), configurable via max-databases in config.
+// The database count is fixed at MaxDatabases (16, matching Redis' default
+// `databases` setting); pekoe does not expose it as a config key.
 func (s *Server) handleSelect(client *pubsub.Client, args [][]byte, writer *ConnWriter) error {
 	if len(args) != 1 {
 		writer.WriteError("ERR wrong number of arguments for 'select' command")
 		return nil
 	}
 
-	dbIndexStr := strings.TrimSpace(string(args[0]))
-	dbIndex, err := strconv.Atoi(dbIndexStr)
-	if err != nil {
-		writer.WriteError("ERR invalid DB index")
+	dbIndex64, ok := parseStrictInt64(args[0])
+	if !ok {
+		writer.WriteError("ERR value is not an integer or out of range")
 		return nil
 	}
 
-	if dbIndex < 0 || dbIndex >= MaxDatabases {
+	if dbIndex64 < math.MinInt32 || dbIndex64 > math.MaxInt32 {
+		writer.WriteError("ERR value is out of range, value must between -2147483648 and 2147483647")
+		return nil
+	}
+	if dbIndex64 < 0 || dbIndex64 >= MaxDatabases {
 		writer.WriteError("ERR DB index is out of range")
 		return nil
 	}
 
-	client.SetSelectedDB(dbIndex)
+	client.SetSelectedDB(int(dbIndex64))
 	writer.WriteStatus("OK")
 	return nil
 }
 
-// handleInfo processes INFO command - returns server information.
-// Provides Redis-compatible info about the Pekoe server for client compatibility.
-func (s *Server) handleInfo(writer *ConnWriter) error {
-	// Calculate uptime
-	uptime := int(time.Since(s.startTime).Seconds())
-
-	info := "# Server\r\n" +
-		"redis_version:" + s.version + "\r\n" +
-		"redis_mode:standalone\r\n" +
-		"os:linux 5.15.0\r\n" + // Generic Linux version - in reality we'd get this from uname
-		"arch_bits:64\r\n" +
-		"multiplexing_api:epoll\r\n" + // Linux default
-		"atomicvar_api:stdatomic-gcc\r\n" +
-		"gcc_version:11.2.0\r\n" +
-		"process_id:" + strconv.Itoa(os.Getpid()) + "\r\n" +
-		"process_supervised:no\r\n" +
-		"run_id:" + s.runID + "\r\n" +
-		"tcp_port:" + strconv.Itoa(s.cfg.Port) + "\r\n" +
-		"uptime_in_seconds:" + strconv.Itoa(uptime) + "\r\n" +
-		"uptime_in_days:" + strconv.Itoa(uptime/(3600*24)) + "\r\n" +
-		"hz:10\r\n" + // Default Redis hz
-		"configured_hz:10\r\n" +
-		"lru_clock:0\r\n" + // Not applicable for pubsub-only
-		"\r\n" +
-		"# Clients\r\n" +
-		"connected_clients:" + strconv.Itoa(s.hub.ClientCount()) + "\r\n" +
-		"client_recent_max_input_buffer:0\r\n" +
-		"client_recent_max_output_buffer:0\r\n" +
-		"blocked_clients:0\r\n" +
-		"tracking_clients:0\r\n" +
-		"pubsub_clients:" + strconv.Itoa(s.hub.ClientCount()) + "\r\n" + // Approximation: all clients are pubsub
-		"watching_clients:0\r\n" +
-		"\r\n" +
-		"# Memory\r\n" +
-		"used_memory:0\r\n" +
-		"used_memory_human:0B\r\n" +
-		"used_memory_rss:0\r\n" +
-		"used_memory_peak:0\r\n" +
-		"used_memory_lua:0\r\n" + // Not applicable
-		"\r\n" +
-		"# Persistence\r\n" +
-		"loading:0\r\n" +
-		"rdb_changes_since_last_save:0\r\n" +
-		"rdb_bgsave_in_progress:0\r\n" +
-		"rdb_last_save_time:0\r\n" +
-		"rdb_last_bgsave_status:ok\r\n" +
-		"rdb_last_bgsave_time_sec:0\r\n" +
-		"rdb_current_bgsave_time_sec:-1\r\n" +
-		"aof_enabled:0\r\n" +
-		"aof_rewrite_in_progress:0\r\n" +
-		"aof_rewrite_scheduled:0\r\n" +
-		"aof_last_rewrite_time_sec:0\r\n" +
-		"aof_last_bgrewrite_status:ok\r\n" +
-		"aof_last_write_status:ok\r\n" +
-		"\r\n" +
-		"# Stats\r\n" +
-		"total_connections_received:0\r\n" + // Would need to track this
-		"total_commands_processed:0\r\n" + // Would need to track this
-		"instantaneous_ops_per_sec:0\r\n" +
-		"total_net_input_bytes:0\r\n" + // Would need to track
-		"total_net_output_bytes:0\r\n" + // Would need to track
-		"instantaneous_input_kbps:0\r\n" +
-		"instantaneous_output_kbps:0\r\n" +
-		"rejected_connections:0\r\n" +
-		"sync_full:0\r\n" +
-		"sync_partial:0\r\n" +
-		"expired_keys:0\r\n" +
-		"evicted_keys:0\r\n" +
-		"keyspace_hits:0\r\n" +
-		"keyspace_misses:0\r\n" +
-		"pubsub_channels:" + strconv.Itoa(s.hub.TotalChannels()) + "\r\n" +
-		"pubsub_patterns:" + strconv.Itoa(s.hub.PatternCount()) + "\r\n" +
-		"latest_fork_usec:0\r\n" +
-		"\r\n" +
-		"# Replication\r\n" +
-		"role:master\r\n" +
-		"connected_slaves:0\r\n" +
-		"master_failover_state:no-failover\r\n" +
-		"master_repl_offset:0\r\n" +
-		"repl_backlog_active:0\r\n" +
-		"repl_backlog_size:1048576\r\n" +
-		"repl_backlog_first_byte_offset:0\r\n" +
-		"repl_backlog_histlen:0\r\n" +
-		"\r\n" +
-		"# CPU\r\n" +
-		"used_cpu_sys:0.00\r\n" +
-		"used_cpu_user:0.00\r\n" +
-		"used_cpu_sys_children:0.00\r\n" +
-		"used_cpu_user_children:0.00\r\n" +
-		"\r\n" +
-		"# Keyspace\r\n"
-
-	writer.WriteBulk([]byte(info))
+// handleInfo processes INFO [section ...].
+func (s *Server) handleInfo(args [][]byte, writer *ConnWriter) error {
+	writer.WriteVerbatim([]byte(s.buildInfo(args)), "txt")
 	return nil
 }
 
 // handlePsubscribe processes PSUBSCRIBE command.
 // PSUBSCRIBE pattern [pattern ...] - Subscribe to channels matching patterns.
+// Each pattern addition and its ack are one atomic step with respect to
+// fan-out (target ordering rule; A4).
 func (s *Server) handlePsubscribe(client *pubsub.Client, patterns [][]byte, writer *ConnWriter) error {
 	if len(patterns) == 0 {
 		writer.WriteError("ERR wrong number of arguments for 'psubscribe' command")
@@ -613,19 +831,9 @@ func (s *Server) handlePsubscribe(client *pubsub.Client, patterns [][]byte, writ
 
 	for _, p := range patterns {
 		pattern := string(p)
-		ok, err := s.hub.PatternSubscribe(client, pattern)
-		if err != nil {
-			writer.WriteError(fmt.Sprintf("ERR %v", err))
-			return nil
-		}
-		if ok {
-			logger.Debug("client=%s event=psubscribe pattern=%s", client.RemoteAddr(), pattern)
-			// Send confirmation in format: ["psubscribe", pattern, count]
-			writer.WriteArray([]protocol.Value{
-				protocol.Bulk("psubscribe"),
-				protocol.Bulk(pattern),
-				protocol.Int(int64(client.PatternSubsCount())),
-			})
+		newSub := s.hub.PatternSubscribeOrdered(client, pattern)
+		if newSub {
+			logger.Debug("client=%s event=psubscribe pattern=%s", client.RemoteAddr(), logValue(pattern))
 		}
 	}
 	return nil
@@ -633,40 +841,30 @@ func (s *Server) handlePsubscribe(client *pubsub.Client, patterns [][]byte, writ
 
 // handlePunsubscribe processes PUNSUBSCRIBE command.
 // PUNSUBSCRIBE [pattern [pattern ...]] - Unsubscribe from patterns.
+// Each named removal and its ack are one atomic step with respect to fan-out
+// (target ordering rule; A4).
 func (s *Server) handlePunsubscribe(client *pubsub.Client, patterns [][]byte, writer *ConnWriter) error {
 	if len(patterns) == 0 {
-		// Unsubscribe from all patterns
 		pats := client.GetPatterns()
 		if len(pats) == 0 {
-			// No pattern subscriptions - send single punsubscribe message with -1 (Redis behavior)
-			writer.WriteArray([]protocol.Value{
-				protocol.Bulk("punsubscribe"),
-				protocol.Bulk("-1"),
-				protocol.Int(0),
+			// No registry mutation is involved, so there is no ordering hazard.
+			writer.WritePush([]protocol.Value{
+				protocol.NewBulkString("punsubscribe"),
+				protocol.NewNull(),
+				protocol.NewInt(int64(client.TotalSubscriptionCount())),
 			})
 			return nil
 		}
 		for _, pattern := range pats {
-			s.hub.PatternUnsubscribe(client, pattern)
-			writer.WriteArray([]protocol.Value{
-				protocol.Bulk("punsubscribe"),
-				protocol.Bulk(pattern),
-				protocol.Int(int64(client.PatternSubsCount())),
-			})
+			s.hub.PatternUnsubscribeOrdered(client, pattern)
 		}
-	} else {
-		// Unsubscribe from specified patterns - only send response if actually subscribed
-		for _, p := range patterns {
-			pattern := string(p)
-			removed := s.hub.PatternUnsubscribe(client, pattern)
-			if removed {
-				logger.Debug("client=%s event=punsubscribe pattern=%s", client.RemoteAddr(), pattern)
-				writer.WriteArray([]protocol.Value{
-					protocol.Bulk("punsubscribe"),
-					protocol.Bulk(pattern),
-					protocol.Int(int64(client.PatternSubsCount())),
-				})
-			}
+		return nil
+	}
+	for _, p := range patterns {
+		pattern := string(p)
+		removed := s.hub.PatternUnsubscribeOrdered(client, pattern)
+		if removed {
+			logger.Debug("client=%s event=punsubscribe pattern=%s", client.RemoteAddr(), logValue(pattern))
 		}
 	}
 	return nil

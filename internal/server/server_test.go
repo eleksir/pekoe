@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/eleksir/pekoe/internal/config"
+	"github.com/eleksir/pekoe/internal/glob"
 	"github.com/eleksir/pekoe/internal/protocol"
 	"github.com/eleksir/pekoe/internal/pubsub"
 )
@@ -48,9 +49,10 @@ func (m *mockAddr) Network() string { return "tcp" }
 func (m *mockAddr) String() string  { return m.s }
 
 type mockHub struct {
-	subs     map[string]map[*pubsub.Client]struct{}
-	patterns map[string]map[*pubsub.Client]struct{}
-	clients  map[uint64]*pubsub.Client
+	subs        map[string]map[*pubsub.Client]struct{}
+	patterns    map[string]map[*pubsub.Client]struct{}
+	clients     map[uint64]*pubsub.Client
+	clientOrder []*pubsub.Client // registration order, like server.clients
 }
 
 func newMockHub() *mockHub {
@@ -59,6 +61,11 @@ func newMockHub() *mockHub {
 		patterns: make(map[string]map[*pubsub.Client]struct{}),
 		clients:  make(map[uint64]*pubsub.Client),
 	}
+}
+
+func (m *mockHub) RegisterClient(client *pubsub.Client) {
+	m.clients[client.ID()] = client
+	m.clientOrder = append(m.clientOrder, client)
 }
 
 func (m *mockHub) Subscribe(client *pubsub.Client, channel string) bool {
@@ -133,6 +140,92 @@ func (m *mockHub) PatternCount() int {
 	return count
 }
 
+// Ordered operations mirror the real hub: registry mutation and the enqueue
+// of every frame the operation produces are one step.
+
+func (m *mockHub) SubscribeOrdered(client *pubsub.Client, channel string) bool {
+	if m.subs[channel] == nil {
+		m.subs[channel] = make(map[*pubsub.Client]struct{})
+	}
+	_, dup := m.subs[channel][client]
+	m.subs[channel][client] = struct{}{}
+	client.EnqueuePubsubAck("subscribe", channel, client.TotalSubscriptionCount())
+	return !dup
+}
+
+func (m *mockHub) UnsubscribeOrdered(client *pubsub.Client, channel string) bool {
+	removed := false
+	if m.subs[channel] != nil {
+		if _, ok := m.subs[channel][client]; ok {
+			delete(m.subs[channel], client)
+			if len(m.subs[channel]) == 0 {
+				delete(m.subs, channel)
+			}
+			removed = true
+		}
+	}
+	client.EnqueuePubsubAck("unsubscribe", channel, client.TotalSubscriptionCount())
+	return removed
+}
+
+func (m *mockHub) PatternSubscribeOrdered(client *pubsub.Client, pattern string) bool {
+	if m.patterns[pattern] == nil {
+		m.patterns[pattern] = make(map[*pubsub.Client]struct{})
+	}
+	_, dup := m.patterns[pattern][client]
+	m.patterns[pattern][client] = struct{}{}
+	client.EnqueuePubsubAck("psubscribe", pattern, client.TotalSubscriptionCount())
+	return !dup
+}
+
+func (m *mockHub) PatternUnsubscribeOrdered(client *pubsub.Client, pattern string) bool {
+	removed := false
+	if m.patterns[pattern] != nil {
+		if _, ok := m.patterns[pattern][client]; ok {
+			delete(m.patterns[pattern], client)
+			if len(m.patterns[pattern]) == 0 {
+				delete(m.patterns, pattern)
+			}
+			removed = true
+		}
+	}
+	client.EnqueuePubsubAck("punsubscribe", pattern, client.TotalSubscriptionCount())
+	return removed
+}
+
+func (m *mockHub) PublishOrdered(publisher *pubsub.Client, replySuppressed bool, channel string, message []byte) int {
+	count := m.publishCount(channel)
+	if publisher != nil && !replySuppressed {
+		publisher.EnqueueIntegerReply(int64(count))
+	}
+	if clients, ok := m.subs[channel]; ok {
+		for c := range clients {
+			c.EnqueueChannelMessage(channel, message)
+		}
+	}
+	for pattern, clients := range m.patterns {
+		if !glob.Match(pattern, channel) {
+			continue
+		}
+		for c := range clients {
+			c.EnqueuePatternMessage(pattern, channel, message)
+		}
+	}
+	return count
+}
+
+// publishCount returns what PublishOrdered would count before enqueueing, so
+// the mock can pre-compute the reply without a second snapshot.
+func (m *mockHub) publishCount(channel string) int {
+	count := m.ChannelCount(channel)
+	for pattern, clients := range m.patterns {
+		if glob.Match(pattern, channel) {
+			count += len(clients)
+		}
+	}
+	return count
+}
+
 func (m *mockHub) ChannelCount(channel string) int {
 	if m.subs[channel] == nil {
 		return 0
@@ -143,23 +236,49 @@ func (m *mockHub) ChannelCount(channel string) int {
 func (m *mockHub) ChannelList(pattern string) []string {
 	channels := make([]string, 0, len(m.subs))
 	for ch := range m.subs {
-		if pattern == "" {
+		if glob.Match(pattern, ch) {
 			channels = append(channels, ch)
 		}
 	}
 	return channels
 }
 
+func (m *mockHub) AllChannels() []string {
+	channels := make([]string, 0, len(m.subs))
+	for ch := range m.subs {
+		channels = append(channels, ch)
+	}
+	return channels
+}
+
+func (m *mockHub) CollectDeliveries(channel string) []pubsub.Delivery {
+	var out []pubsub.Delivery
+	for c := range m.subs[channel] {
+		out = append(out, pubsub.Delivery{Client: c})
+	}
+	for p, clients := range m.patterns {
+		if !glob.Match(p, channel) {
+			continue
+		}
+		for c := range clients {
+			out = append(out, pubsub.Delivery{Client: c, Pattern: p, ViaPattern: true})
+		}
+	}
+	return out
+}
+
 func (m *mockHub) TotalChannels() int {
 	return len(m.subs)
 }
 
-func (m *mockHub) RegisterClient(client *pubsub.Client) {
-	m.clients[client.ID()] = client
-}
-
 func (m *mockHub) UnregisterClient(client *pubsub.Client) {
 	delete(m.clients, client.ID())
+	for i, c := range m.clientOrder {
+		if c == client {
+			m.clientOrder = append(m.clientOrder[:i], m.clientOrder[i+1:]...)
+			break
+		}
+	}
 }
 
 func (m *mockHub) GetClient(id uint64) *pubsub.Client {
@@ -167,16 +286,15 @@ func (m *mockHub) GetClient(id uint64) *pubsub.Client {
 }
 
 func (m *mockHub) GetAllClients() []*pubsub.Client {
-	clients := make([]*pubsub.Client, 0, len(m.clients))
-	for _, c := range m.clients {
-		clients = append(clients, c)
-	}
-	return clients
+	return append([]*pubsub.Client(nil), m.clientOrder...)
 }
 
 func (m *mockHub) ClientCount() int {
 	return len(m.clients)
 }
+
+// WithWriteLock runs fn directly: the mock hub has no concurrent fan-out.
+func (m *mockHub) WithWriteLock(fn func()) { fn() }
 
 func TestNewServer(t *testing.T) {
 	cfg := &config.Config{
@@ -298,9 +416,9 @@ func TestConnWriterWriteArray(t *testing.T) {
 	w := NewConnWriter(conn)
 
 	w.WriteArray([]protocol.Value{
-		protocol.Bulk("message"),
-		protocol.Bulk("news"),
-		protocol.Bulk("hello"),
+		protocol.NewBulkString("message"),
+		protocol.NewBulkString("news"),
+		protocol.NewBulkString("hello"),
 	})
 	_ = w.Flush()
 
@@ -595,7 +713,7 @@ func TestHandlePublish(t *testing.T) {
 	conn := newMockServerConn()
 	w := NewConnWriter(conn)
 
-	err := srv.handlePublish([][]byte{[]byte("news"), []byte("Hello")}, w)
+	err := srv.handlePublish(nil, [][]byte{[]byte("news"), []byte("Hello")}, w)
 	if err != nil {
 		t.Errorf("handlePublish() error: %v", err)
 	}
@@ -609,7 +727,7 @@ func TestHandlePublishWrongArgs(t *testing.T) {
 	conn := newMockServerConn()
 	w := NewConnWriter(conn)
 
-	err := srv.handlePublish([][]byte{[]byte("news")}, w)
+	err := srv.handlePublish(nil, [][]byte{[]byte("news")}, w)
 	if err != nil {
 		t.Errorf("handlePublish() error: %v", err)
 	}
@@ -665,17 +783,19 @@ func TestCommandStruct(t *testing.T) {
 }
 
 func TestChannelList(t *testing.T) {
-	cfg := &config.Config{Bind: "127.0.0.1", Port: 6379}
 	hub := newMockHub()
-	srv := New(cfg, hub)
 
 	client := pubsub.NewClient(newMockServerConn())
 	hub.Subscribe(client, "news")
 	hub.Subscribe(client, "sports")
 
-	channels := srv.channelList("")
-	if len(channels) != 2 {
-		t.Errorf("channelList() = %v, want 2 channels", channels)
+	// An empty pattern matches only the empty channel, not every channel.
+	if got := hub.ChannelList(""); len(got) != 0 {
+		t.Errorf("ChannelList(\"\") = %v, want none", got)
+	}
+	got := hub.ChannelList("n*")
+	if len(got) != 1 || got[0] != "news" {
+		t.Errorf("ChannelList(n*) = %v, want [news]", got)
 	}
 }
 
@@ -964,8 +1084,8 @@ func TestProcessCommandClientReply(t *testing.T) {
 
 	_ = w.Flush()
 
-	if conn.writer.String() != "+OK\r\n" {
-		t.Errorf("CLIENT REPLY response = %q, want +OK", conn.writer.String())
+	if conn.writer.String() != "" {
+		t.Errorf("CLIENT REPLY SKIP response = %q, want no reply", conn.writer.String())
 	}
 }
 
@@ -974,6 +1094,8 @@ func TestProcessCommandClientTracking(t *testing.T) {
 	hub := newMockHub()
 	srv := New(cfg, hub)
 
+	client := pubsub.NewClient(newMockServerConn())
+
 	conn := newMockServerConn()
 	w := NewConnWriter(conn)
 
@@ -981,7 +1103,7 @@ func TestProcessCommandClientTracking(t *testing.T) {
 		Args: [][]byte{[]byte("client"), []byte("tracking"), []byte("on")},
 	}
 
-	err := srv.processCommand(nil, cmd, w)
+	err := srv.processCommand(client, cmd, w)
 	if err != nil {
 		t.Errorf("processCommand(CLIENT TRACKING) error = %v", err)
 	}

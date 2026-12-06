@@ -12,7 +12,7 @@ func TestMatch(t *testing.T) {
 	}{
 		{"", "", true},
 		{"", "foo", false},
-		{"*", "", true},
+		{"*", "", false}, // Redis stringmatchlen: '*' does not match an empty string
 		{"*", "foo", true},
 		{"*", "foo/bar", true},
 		{"foo", "foo", true},

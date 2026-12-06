@@ -3,11 +3,19 @@
 package pubsub
 
 import (
-	"fmt"
-	"regexp"
-	"strings"
 	"sync"
+
+	"github.com/eleksir/pekoe/internal/glob"
 )
+
+// Delivery is one pub/sub delivery. ViaPattern is false for a direct channel
+// subscription and true for a pattern match. The empty string is a valid
+// pattern, so ViaPattern (not Pattern == "") distinguishes the two cases.
+type Delivery struct {
+	Client     *Client
+	Pattern    string
+	ViaPattern bool
+}
 
 // Hub maintains the mapping between channels and their subscribers.
 type Hub struct {
@@ -15,37 +23,18 @@ type Hub struct {
 	subs     map[string]map[*Client]struct{}
 	patterns map[string]*patternEntry
 
-	// Client registry for CLIENT LIST/INFO/KILL commands
-	clients map[uint64]*Client
-
-	// Rate limiting
-	patternCount int // Total active pattern subscriptions
-	channelCount int // Total active channel subscriptions
+	// Client registry for CLIENT LIST/INFO/KILL commands. clientOrder keeps
+	// the registration order so CLIENT LIST reports lines in the order the
+	// connections were added, like server.clients order (A12).
+	clients     map[uint64]*Client
+	clientOrder []*Client
 }
 
-// MaxPatternSubscriptions limits pattern subscriptions to prevent DoS
-const MaxPatternSubscriptions = 10000
-
-// MaxChannelSubscriptions limits channel subscriptions per client to prevent DoS
-const MaxChannelSubscriptions = 10000
-
-// patternEntry holds compiled regex and subscribers for a pattern.
+// patternEntry holds subscribers for a pattern. Patterns are matched with the
+// Redis byte-oriented glob matcher, never compiled to regular expressions.
 type patternEntry struct {
-	regex   *regexp.Regexp
 	clients map[*Client]struct{}
 }
-
-// patternCache caches compiled regex patterns to avoid recompilation.
-type patternCacheType struct {
-	sync.Map
-}
-
-// Delete removes a pattern from the cache
-func (pc *patternCacheType) Delete(pattern string) {
-	pc.Map.Delete(pattern)
-}
-
-var patternCache = patternCacheType{}
 
 // NewHub creates a new pubsub hub instance ready for use.
 func NewHub() *Hub {
@@ -56,18 +45,70 @@ func NewHub() *Hub {
 	}
 }
 
-// RegisterClient adds a client to the registry
+// RegisterClient adds a client to the registry, recording its registration
+// order for CLIENT LIST (server.clients order; A12).
 func (h *Hub) RegisterClient(client *Client) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.clients[client.ID()] = client
+	h.clientOrder = append(h.clientOrder, client)
 }
 
-// UnregisterClient removes a client from the registry
+// UnregisterClient removes a client from the registry and from every
+// channel/pattern subscription in one atomic step under the hub lock, so a
+// concurrent CLIENT KILL can never leave the client registered in subs
+// while its owner goroutine is still finishing (B6). It walks the client's own
+// subscription sets, so teardown is O(client subscriptions), not O(all hub
+// channels/patterns) (C12-3); removing each entry from the hub registries under
+// the same lock keeps the cleanup atomic. The client's own sets are cleared too,
+// so the owner's later UnsubscribeAll (connection teardown) becomes an idempotent
+// no-op, and the KILL path needs no separate unsubscribe step (C8-K8).
+// Lock order hub.mu -> client.mu.
 func (h *Hub) UnregisterClient(client *Client) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	delete(h.clients, client.ID())
+	for i, c := range h.clientOrder {
+		if c == client {
+			// Shift left and clear the vacated tail slot: the in-place removal must
+			// not keep a dead *Client reachable from the backing array.
+			copy(h.clientOrder[i:], h.clientOrder[i+1:])
+			h.clientOrder[len(h.clientOrder)-1] = nil
+			h.clientOrder = h.clientOrder[:len(h.clientOrder)-1]
+			break
+		}
+	}
+	h.dropClientSubscriptionsLocked(client)
+}
+
+// dropClientSubscriptionsLocked removes a client from the hub registries for
+// the channels and patterns it owns, then clears its own sets. The caller must
+// hold h.mu. Walking the client's sets (rather than the whole hub) keeps
+// teardown proportional to this client's subscriptions (C12-3); the two sides
+// are maintained together under h.mu, so the sets describe exactly the entries
+// to delete.
+func (h *Hub) dropClientSubscriptionsLocked(client *Client) {
+	for _, channel := range client.GetChannels() {
+		clients, ok := h.subs[channel]
+		if !ok {
+			continue
+		}
+		delete(clients, client)
+		if len(clients) == 0 {
+			delete(h.subs, channel)
+		}
+	}
+	for _, pattern := range client.GetPatterns() {
+		entry, ok := h.patterns[pattern]
+		if !ok {
+			continue
+		}
+		delete(entry.clients, client)
+		if len(entry.clients) == 0 {
+			delete(h.patterns, pattern)
+		}
+	}
+	client.ClearSubscriptions()
 }
 
 // GetClient returns a client by ID, or nil if not found
@@ -77,16 +118,24 @@ func (h *Hub) GetClient(id uint64) *Client {
 	return h.clients[id]
 }
 
-// GetAllClients returns a slice of all registered clients
+// GetAllClients returns all registered clients in registration order — the
+// order the connections were added, which CLIENT LIST reports as
+// server.clients order (A12).
 func (h *Hub) GetAllClients() []*Client {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
+	return append([]*Client(nil), h.clientOrder...)
+}
 
-	clients := make([]*Client, 0, len(h.clients))
-	for _, c := range h.clients {
-		clients = append(clients, c)
-	}
-	return clients
+// WithWriteLock runs fn while holding the hub write lock. The ordered publish
+// and ack paths already hold it, so a command that switches a client's RESP
+// mode can enqueue its reply and install the new version atomically with them:
+// no frame encoded for the new mode can precede the reply that announces the
+// switch (P-c12-1).
+func (h *Hub) WithWriteLock(fn func()) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	fn()
 }
 
 // ClientCount returns the number of connected clients
@@ -96,21 +145,17 @@ func (h *Hub) ClientCount() int {
 	return len(h.clients)
 }
 
-// Subscribe adds a client to a channel.
+// Subscribe adds a client to a channel. Empty channel names are valid.
+// Silent: use SubscribeOrdered when the ack must be atomic with the mutation.
 func (h *Hub) Subscribe(client *Client, channel string) bool {
-	if channel == "" {
-		return false
-	}
-
-	// Must hold hub mutex when modifying the global subs map
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	return h.subscribeLocked(client, channel)
+}
 
-	// Check per-client subscription limit
-	if client.SubsCount() >= MaxChannelSubscriptions {
-		return false
-	}
-
+// subscribeLocked adds the subscription under a held hub lock. The caller
+// must hold h.mu.
+func (h *Hub) subscribeLocked(client *Client, channel string) bool {
 	clients, exists := h.subs[channel]
 	if !exists {
 		clients = make(map[*Client]struct{})
@@ -122,21 +167,21 @@ func (h *Hub) Subscribe(client *Client, channel string) bool {
 	}
 
 	clients[client] = struct{}{}
-	h.channelCount++
 	client.AddSubscription(channel)
 	return true
 }
 
-// Unsubscribe removes a client from a channel.
+// Unsubscribe removes a client from a channel. Empty channel names are valid.
+// Silent: use UnsubscribeOrdered when the ack must be atomic with the mutation.
 func (h *Hub) Unsubscribe(client *Client, channel string) bool {
-	if channel == "" {
-		return false
-	}
-
-	// Must hold hub mutex when modifying the global subs map
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	return h.unsubscribeLocked(client, channel)
+}
 
+// unsubscribeLocked removes the subscription under a held hub lock. The
+// caller must hold h.mu.
+func (h *Hub) unsubscribeLocked(client *Client, channel string) bool {
 	clients, exists := h.subs[channel]
 	if !exists {
 		return false
@@ -152,7 +197,6 @@ func (h *Hub) Unsubscribe(client *Client, channel string) bool {
 		delete(h.subs, channel)
 	}
 
-	h.channelCount--
 	client.RemoveSubscription(channel)
 	return true
 }
@@ -170,158 +214,107 @@ func (h *Hub) UnsubscribeAll(client *Client) {
 	}
 }
 
-// Publish sends a message to all subscribers of a channel.
-func (h *Hub) Publish(channel string, message []byte) int {
-	// Copy clients under lock, then release lock before sending
+// CollectDeliveries returns all deliveries for a publish: direct channel
+// subscribers first, then each matching (pattern, client) pair. The caller can
+// enqueue them after the publisher's own command reply.
+func (h *Hub) CollectDeliveries(channel string) []Delivery {
 	h.mu.RLock()
-	clients, exists := h.subs[channel]
-	if !exists || len(clients) == 0 {
-		h.mu.RUnlock()
-		return 0
-	}
-
-	clientList := make([]*Client, 0, len(clients))
-	for client := range clients {
-		clientList = append(clientList, client)
-	}
-	h.mu.RUnlock()
-
-	count := 0
-	for _, client := range clientList {
-		if err := client.sendMessage(channel, message); err != nil {
-			h.removeClientFromChannel(client, channel)
-			continue
-		}
-		count++
-	}
-
-	return count
+	defer h.mu.RUnlock()
+	return h.collectDeliveriesLocked(channel)
 }
 
-// PublishToPattern sends a message to all clients subscribed to patterns matching the channel.
-// nolint: cyclop
-func (h *Hub) PublishToPattern(channel string, message []byte) int {
-	h.mu.RLock()
-
-	// Collect unique patterns that match the channel using a map for O(1) deduplication
-	matchedPatterns := make(map[string]bool)
+// collectDeliveriesLocked snapshots the deliveries for a channel under a held
+// hub lock: direct channel subscribers first, then each matching
+// (pattern, client) pair. The caller must hold at least h.mu.RLock.
+func (h *Hub) collectDeliveriesLocked(channel string) []Delivery {
+	// Size the snapshot for the direct subscribers; the pattern matches are
+	// appended after them and may grow the slice.
+	deliveries := make([]Delivery, 0, len(h.subs[channel]))
+	for client := range h.subs[channel] {
+		deliveries = append(deliveries, Delivery{Client: client})
+	}
 	for pattern, entry := range h.patterns {
-		if entry.regex.MatchString(channel) {
-			matchedPatterns[pattern] = true
+		if !glob.Match(pattern, channel) {
+			continue
+		}
+		for client := range entry.clients {
+			deliveries = append(deliveries, Delivery{Client: client, Pattern: pattern, ViaPattern: true})
 		}
 	}
+	return deliveries
+}
 
-	if len(matchedPatterns) == 0 {
-		h.mu.RUnlock()
-		return 0
-	}
-
-	type match struct {
-		client  *Client
-		pattern string
-	}
-	var matches []match
-
-	for pattern := range matchedPatterns {
-		if entry, ok := h.patterns[pattern]; ok {
-			for client := range entry.clients {
-				matches = append(matches, match{client: client, pattern: pattern})
-			}
-		}
-	}
-	h.mu.RUnlock()
-
+// Publish sends direct channel messages. Silent legacy helper kept for
+// callers/tests that do not need publisher-aware ordering. Per PUB-024 a
+// delivery attempt to a connection that can no longer accept frames is
+// counted and dropped — it never unsubscribes (A27).
+func (h *Hub) Publish(channel string, message []byte) int {
+	deliveries := h.CollectDeliveries(channel)
 	count := 0
-	for _, m := range matches {
-		if err := m.client.sendPMessage(m.pattern, channel, message); err != nil {
-			h.removeClientFromPattern(m.client, m.pattern)
+	for _, d := range deliveries {
+		if d.ViaPattern {
 			continue
 		}
 		count++
+		d.Client.EnqueueChannelMessage(channel, message)
 	}
-
 	return count
 }
 
-// PatternSubscribe adds a client to a pattern subscription.
-func (h *Hub) PatternSubscribe(client *Client, pattern string) (bool, error) {
-	regex, err := getOrCompilePattern(pattern)
-	if err != nil {
-		return false, fmt.Errorf("invalid pattern: %v", err)
+// PublishToPattern sends pattern messages. Silent legacy helper kept for
+// callers/tests that do not need publisher-aware ordering; see Publish for
+// the PUB-024 failure rule (A27).
+func (h *Hub) PublishToPattern(channel string, message []byte) int {
+	deliveries := h.CollectDeliveries(channel)
+	count := 0
+	for _, d := range deliveries {
+		if !d.ViaPattern {
+			continue
+		}
+		count++
+		d.Client.EnqueuePatternMessage(d.Pattern, channel, message)
 	}
+	return count
+}
 
+// PatternSubscribe adds a client to a pattern subscription. Patterns are opaque
+// byte strings; no validation or compilation is performed.
+// Silent: use PatternSubscribeOrdered when the ack must be atomic.
+func (h *Hub) PatternSubscribe(client *Client, pattern string) (bool, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	return h.patternSubscribeLocked(client, pattern), nil
+}
 
+// patternSubscribeLocked adds the pattern subscription under a held hub lock.
+// The caller must hold h.mu.
+func (h *Hub) patternSubscribeLocked(client *Client, pattern string) bool {
 	entry, exists := h.patterns[pattern]
 	if !exists {
-		entry = &patternEntry{
-			regex:   regex,
-			clients: make(map[*Client]struct{}),
-		}
+		entry = &patternEntry{clients: make(map[*Client]struct{})}
 		h.patterns[pattern] = entry
 	}
 
 	if _, already := entry.clients[client]; already {
-		return false, nil
-	}
-
-	// Check pattern subscription limit to prevent DoS
-	if h.patternCount >= MaxPatternSubscriptions {
-		return false, fmt.Errorf("too many pattern subscriptions")
+		return false
 	}
 
 	entry.clients[client] = struct{}{}
-	h.patternCount++
-
 	client.AddPatternSubscription(pattern)
-	return true, nil
-}
-
-// getOrCompilePattern returns a cached compiled regex or compiles and caches a new one.
-func getOrCompilePattern(pattern string) (*regexp.Regexp, error) {
-	if cached, ok := patternCache.Load(pattern); ok {
-		return cached.(*regexp.Regexp), nil
-	}
-
-	regex, err := compilePattern(pattern)
-	if err != nil {
-		return nil, err
-	}
-
-	patternCache.Store(pattern, regex)
-	return regex, nil
-}
-
-func compilePattern(pattern string) (*regexp.Regexp, error) {
-	var buf strings.Builder
-	for i := 0; i < len(pattern); i++ {
-		switch pattern[i] {
-		case '*':
-			buf.WriteString(".*")
-		case '?':
-			buf.WriteByte('.')
-		case '\\':
-			if i+1 < len(pattern) {
-				buf.WriteByte('\\')
-				buf.WriteByte(pattern[i+1])
-				i++
-			}
-		case '.', '+', '(', ')', '[', ']', '{', '}', '^', '$', '|':
-			buf.WriteByte('\\')
-			buf.WriteByte(pattern[i])
-		default:
-			buf.WriteByte(pattern[i])
-		}
-	}
-	return regexp.Compile("^" + buf.String() + "$")
+	return true
 }
 
 // PatternUnsubscribe removes a client from a pattern subscription.
+// Silent: use PatternUnsubscribeOrdered when the ack must be atomic.
 func (h *Hub) PatternUnsubscribe(client *Client, pattern string) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	return h.patternUnsubscribeLocked(client, pattern)
+}
 
+// patternUnsubscribeLocked removes the pattern subscription under a held hub
+// lock. The caller must hold h.mu.
+func (h *Hub) patternUnsubscribeLocked(client *Client, pattern string) bool {
 	entry, exists := h.patterns[pattern]
 	if !exists {
 		return false
@@ -335,57 +328,17 @@ func (h *Hub) PatternUnsubscribe(client *Client, pattern string) bool {
 
 	if len(entry.clients) == 0 {
 		delete(h.patterns, pattern)
-		h.patternCount--
-		// Remove pattern from cache
-		patternCache.Delete(pattern)
 	}
 
 	client.RemovePatternSubscription(pattern)
 	return true
 }
 
-// PatternCount returns the total number of pattern subscriptions.
+// PatternCount returns the number of distinct hub-wide pattern entries.
 func (h *Hub) PatternCount() int {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
-
-	count := 0
-	for _, entry := range h.patterns {
-		count += len(entry.clients)
-	}
-	return count
-}
-
-// RemoveClientFromChannel handles cleanup when a client's connection fails.
-func (h *Hub) removeClientFromChannel(client *Client, channel string) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-
-	if clients, ok := h.subs[channel]; ok {
-		if _, exists := clients[client]; exists {
-			delete(clients, client)
-			if len(clients) == 0 {
-				delete(h.subs, channel)
-			}
-		}
-	}
-	client.RemoveSubscription(channel)
-}
-
-// RemoveClientFromPattern handles cleanup when a client's connection fails for patterns.
-func (h *Hub) removeClientFromPattern(client *Client, pattern string) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-
-	if entry, ok := h.patterns[pattern]; ok {
-		if _, exists := entry.clients[client]; exists {
-			delete(entry.clients, client)
-			if len(entry.clients) == 0 {
-				delete(h.patterns, pattern)
-			}
-		}
-	}
-	client.RemovePatternSubscription(pattern)
+	return len(h.patterns)
 }
 
 // ChannelCount returns the number of subscribers to a specific channel.
@@ -407,28 +360,25 @@ func (h *Hub) TotalChannels() int {
 	return len(h.subs)
 }
 
-// ChannelList returns a list of all active channel names, optionally filtered by pattern.
+// AllChannels returns every active channel name, including the empty channel.
+func (h *Hub) AllChannels() []string {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	channels := make([]string, 0, len(h.subs))
+	for ch := range h.subs {
+		channels = append(channels, ch)
+	}
+	return channels
+}
+
+// ChannelList returns a list of active channel names matching pattern.
 func (h *Hub) ChannelList(pattern string) []string {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 
-	if pattern == "" {
-		channels := make([]string, 0, len(h.subs))
-		for ch := range h.subs {
-			channels = append(channels, ch)
-		}
-		return channels
-	}
-
-	// Compile pattern once outside the loop (using cache)
-	regex, err := getOrCompilePattern(pattern)
-	if err != nil {
-		return nil
-	}
-
 	channels := make([]string, 0, len(h.subs))
 	for ch := range h.subs {
-		if regex.MatchString(ch) {
+		if glob.Match(pattern, ch) {
 			channels = append(channels, ch)
 		}
 	}

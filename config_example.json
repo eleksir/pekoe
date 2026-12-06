@@ -7,5 +7,6 @@
   "max_message_bytes": 536870912,
   "log_level": "info",
   "log_file": "",
-  "pid_file": ""
+  "pid_file": "",
+  "shutdown_timeout": 30
 }

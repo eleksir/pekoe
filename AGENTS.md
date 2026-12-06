@@ -11,13 +11,13 @@ A lightweight, focused Pub/Sub message broker that provides core Redis pub/sub c
 ### Key Design Decisions
 
 1. **Go stdlib only** - Avoid external dependencies for simplicity and security
-2. **Per-channel locking** - Fine-grained concurrency control in the pubsub hub to maximize throughput
-3. **RESP protocol** - Full Redis-compatible wire protocol for client compatibility
+2. **Hub locking** - one `sync.RWMutex` in the pubsub hub guards channel/pattern/client maps (not per-channel locks)
+3. **RESP2/RESP3** - Per-connection protocol switch via HELLO; RESP3 uses push/map/set/null/verbatim frames. Remaining divergences: `../spec/history/defects.md`.
 4. **JSON config** - Human-readable configuration with validation and sensible defaults
 5. **Graceful shutdown** - Signal handling for clean server termination (SIGINT, SIGTERM)
 6. **Log re-opening** - SIGUSR1 (Unix) or SIGHUP (Windows) for log rotation support
 7. **Case-insensitive commands** - Commands are case-insensitive per Redis specification
-9. **INFO command** - Full Redis-compatible INFO output for client compatibility
+9. **INFO command** - Redis-compatible section selection and field tables per `../spec/model/functions/info/info.md`; live values come from runtime state.
 10. **Graceful shutdown timeout** - Configurable timeout to prevent server hanging on misbehaving clients
 
 ## Fundamental Rules
@@ -106,6 +106,9 @@ Building: `make` (builds `pekoe` binary), `make build-all` (cross-compile), `mak
 - Run all tests: `make test` (with race detection) or `go test ./...`
 - Run compatibility tests: `go test ./internal/compatibility/...`
 - Run with verbose: `go test -v ./internal/compatibility/...`
+- Fuzz every parser and state machine: `make fuzz` (`FUZZTIME=30s` to increase the
+  per-target budget) or `make fuzz-long` (2m each). Targets live in
+  `internal/*/fuzz*_test.go`; failing inputs are kept under `testdata/fuzz/`.
 
 ### Test Coverage
 
@@ -113,9 +116,15 @@ Compatibility tests validate pekoe against multiple Redis client libraries:
 
 | Library | Tests | Coverage |
 |---------|-------|----------|
-| go-redis/v9 | 27 | Subscribe, publish, patterns, pubsub commands, unicode, binary |
+| go-redis/v9 | 28 | Subscribe, publish, patterns, pubsub commands, unicode, binary, CLIENT family |
 | rueidis | 9 | Connectivity, publish, unicode messages |
 | redigo | 19 | Raw protocol, subscribe, publish, patterns |
+
+Fuzzing: 24 `Fuzz*` targets cover RESP parsing/serialization, Redis glob matching
+(differential against the C function), command dispatch and reply framing, strict integer
+parsing, INFO/client-list formatting, the pub/sub hub registry model, the effective-maxclients
+fd arithmetic, config decoding, and logger level parsing. `go test ./...` also replays the
+stored fuzz seeds.
 
 Test scenarios include:
 - Basic SUBSCRIBE/PUBLISH/UNSUBSCRIBE
@@ -125,7 +134,7 @@ Test scenarios include:
 - PING command (with and without message)
 - QUIT command
 - SELECT database switching (for client compatibility)
-- INFO server information (full Redis-compatible output)
+- INFO server information (section selection plus full Memory/Persistence/Stats field tables)
 - CLIENT ID, SETNAME, GETNAME, LIST, INFO, KILL, PAUSE, UNPAUSE, REPLY commands
 - Binary-safe messages
 - Empty and long messages
@@ -141,10 +150,12 @@ Test scenarios include:
 - PSUBSCRIBE - Subscribe to patterns
 - PUNSUBSCRIBE - Unsubscribe from patterns
 - PUBLISH - Publish message to channel
-- PUBSUB - Pub/Sub introspection (NUMSUB, CHANNELS, NUMPAT, SHARDCHANNELS, SHARDNUMSUB, HELP)
-- PING - Health check
+- PUBSUB - Pub/Sub introspection (NUMSUB, CHANNELS, NUMPAT, SHARDCHANNELS, SHARDNUMSUB, HELP); SHARD* read an always-empty shard registry (wire-compatible with no shard subscriptions); SSUBSCRIBE/SUNSUBSCRIBE/SPUBLISH are absent by decision.
+- PING - Health check (bulk/message, RESP2 pubsub array)
+- HELLO - RESP2/RESP3 protocol switch and metadata map
+- RESET - Restore a newly connected client state
 - QUIT - Disconnect
-- SELECT - Switch database (for client compatibility, no-op in pekoe)
+- SELECT - Validate and track the selected database for client compatibility (no keyspace)
 - INFO - Server information
 - CLIENT - Connection introspection and control:
   - CLIENT ID - Return unique connection ID
@@ -153,9 +164,10 @@ Test scenarios include:
   - CLIENT INFO - Client connection information
   - CLIENT KILL - Close connections
   - CLIENT PAUSE/UNPAUSE - Pause control
-  - CLIENT REPLY - Reply mode control (ON/OFF/SKIP)
-  - CLIENT TRACKING - Client-side caching (no-op for compatibility)
-  - CLIENT NO-EVICT/NO-TOUCH/CACHING - Compatibility stubs
+  - CLIENT REPLY - ON/OFF/SKIP enforcement (push frames bypass silencing)
+  - CLIENT TRACKING - Option/state validation and TRACKINGINFO/GETREDIR; no invalidation path (no keyspace)
+  - CLIENT NO-EVICT/NO-TOUCH/CACHING - Real flags/validation within pub/sub scope
+  - CLIENT HELP/UNBLOCK/SETINFO/TRACKINGINFO/GETREDIR - Implemented introspection commands
 
 ## Logging
 
@@ -200,4 +212,4 @@ Set to 0 to wait forever (not recommended - server may hang on misbehaving clien
 Each server instance generates a unique 40-character hexadecimal run ID on startup (like Redis). This ID is:
 - Displayed in INFO output as `run_id`
 - Useful for distinguishing between server restarts in logs
-- Generated using 160 bits of cryptographic randomness
+- Generated from `crypto/rand` (160 random bits; it is an identifier, not a secret)

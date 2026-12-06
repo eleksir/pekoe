@@ -2,6 +2,7 @@ package pubsub
 
 import (
 	"net"
+	"strings"
 	"testing"
 	"time"
 )
@@ -187,9 +188,16 @@ func TestHubChannelList(t *testing.T) {
 	hub.Subscribe(client, "news")
 	hub.Subscribe(client, "sports")
 
-	channels = hub.ChannelList("")
+	channels = hub.AllChannels()
 	if len(channels) != 2 {
-		t.Errorf("ChannelList() length = %d, want 2", len(channels))
+		t.Errorf("AllChannels() length = %d, want 2", len(channels))
+	}
+	// An empty glob matches only the empty channel name.
+	if channels = hub.ChannelList(""); len(channels) != 0 {
+		t.Errorf("ChannelList(empty) length = %d, want 0", len(channels))
+	}
+	if channels = hub.ChannelList("*"); len(channels) != 2 {
+		t.Errorf("ChannelList(*) length = %d, want 2", len(channels))
 	}
 }
 
@@ -228,6 +236,37 @@ func TestHubChannelCleanup(t *testing.T) {
 		if ch == "temp" {
 			t.Error("Channel should not be in list after cleanup")
 		}
+	}
+}
+
+// addrConn gives the otherwise minimal mockConn the non-nil addresses that
+// Client.InfoString needs.
+type addrConn struct {
+	*mockConn
+	remote net.Addr
+	local  net.Addr
+}
+
+func (a *addrConn) RemoteAddr() net.Addr { return a.remote }
+func (a *addrConn) LocalAddr() net.Addr  { return a.local }
+
+func TestUpdateActivityRefreshesIdle(t *testing.T) {
+	client := NewClient(&addrConn{
+		mockConn: &mockConn{},
+		remote:   &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1000},
+		local:    &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 6379},
+	})
+	defer func() { _ = client.Close() }()
+	client.mu.Lock()
+	client.lastActive = time.Now().Add(-time.Hour)
+	client.mu.Unlock()
+
+	if idle := client.InfoString(); !strings.Contains(idle, "idle=3600") {
+		t.Fatalf("stale client should report idle=3600: %q", idle)
+	}
+	client.UpdateActivity()
+	if idle := client.InfoString(); !strings.Contains(idle, "idle=0") {
+		t.Fatalf("UpdateActivity should reset idle to 0: %q", idle)
 	}
 }
 

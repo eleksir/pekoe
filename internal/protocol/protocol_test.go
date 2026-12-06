@@ -9,7 +9,7 @@ import (
 func TestParseSimpleString(t *testing.T) {
 	tests := []struct {
 		input    string
-		expected Status
+		expected string
 	}{
 		{"+OK\r\n", "OK"},
 		{"+PONG\r\n", "PONG"},
@@ -23,13 +23,12 @@ func TestParseSimpleString(t *testing.T) {
 			t.Errorf("Parse(%q) error: %v", tt.input, err)
 			continue
 		}
-		status, ok := val.(Status)
-		if !ok {
-			t.Errorf("Parse(%q) got %T, want Status", tt.input, val)
+		if val.Kind() != KindStatus {
+			t.Errorf("Parse(%q) got kind %d, want Status", tt.input, val.Kind())
 			continue
 		}
-		if status != tt.expected {
-			t.Errorf("Parse(%q) = %q, want %q", tt.input, status, tt.expected)
+		if val.Text() != tt.expected {
+			t.Errorf("Parse(%q) = %q, want %q", tt.input, val.Text(), tt.expected)
 		}
 	}
 }
@@ -41,19 +40,18 @@ func TestParseError(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Parse error: %v", err)
 	}
-	errVal, ok := val.(Error)
-	if !ok {
-		t.Fatalf("got %T, want Error", val)
+	if val.Kind() != KindError {
+		t.Fatalf("got kind %d, want Error", val.Kind())
 	}
-	if errVal.Message != "ERR unknown command" {
-		t.Errorf("got %q, want 'ERR unknown command'", errVal.Message)
+	if val.Text() != "ERR unknown command" {
+		t.Errorf("got %q, want 'ERR unknown command'", val.Text())
 	}
 }
 
 func TestParseInteger(t *testing.T) {
 	tests := []struct {
 		input    string
-		expected Int
+		expected int64
 	}{
 		{":0\r\n", 0},
 		{":12345\r\n", 12345},
@@ -67,13 +65,12 @@ func TestParseInteger(t *testing.T) {
 			t.Errorf("Parse(%q) error: %v", tt.input, err)
 			continue
 		}
-		n, ok := val.(Int)
-		if !ok {
-			t.Errorf("Parse(%q) got %T, want Int", tt.input, val)
+		if val.Kind() != KindInt {
+			t.Errorf("Parse(%q) got kind %d, want Int", tt.input, val.Kind())
 			continue
 		}
-		if n != tt.expected {
-			t.Errorf("Parse(%q) = %d, want %d", tt.input, n, tt.expected)
+		if val.Int64() != tt.expected {
+			t.Errorf("Parse(%q) = %d, want %d", tt.input, val.Int64(), tt.expected)
 		}
 	}
 }
@@ -85,7 +82,9 @@ func TestParseBulkString(t *testing.T) {
 	}{
 		{"$5\r\nhello\r\n", []byte("hello")},
 		{"$0\r\n\r\n", []byte("")},
-		{"$-1\r\n", nil},
+		// A top-level `$-1` is not a command array and reports `expected '*'`
+		// (G3); the null bulk element inside a command array is covered by the
+		// server-level framing tests.
 	}
 
 	for _, tt := range tests {
@@ -95,19 +94,12 @@ func TestParseBulkString(t *testing.T) {
 			t.Errorf("Parse(%q) error: %v", tt.input, err)
 			continue
 		}
-		if tt.expected == nil {
-			if val != nil {
-				t.Errorf("Parse(%q) = %v, want nil", tt.input, val)
-			}
+		if val.Kind() != KindBulk {
+			t.Errorf("Parse(%q) got kind %d, want Bulk", tt.input, val.Kind())
 			continue
 		}
-		bulk, ok := val.(Bulk)
-		if !ok {
-			t.Errorf("Parse(%q) got %T, want Bulk", tt.input, val)
-			continue
-		}
-		if string(bulk) != string(tt.expected) {
-			t.Errorf("Parse(%q) = %q, want %q", tt.input, string(bulk), string(tt.expected))
+		if string(val.Bytes()) != string(tt.expected) {
+			t.Errorf("Parse(%q) = %q, want %q", tt.input, string(val.Bytes()), string(tt.expected))
 		}
 	}
 }
@@ -119,12 +111,11 @@ func TestParseArray(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Parse error: %v", err)
 	}
-	arr, ok := val.(Array)
-	if !ok {
-		t.Fatalf("got %T, want Array", val)
+	if val.Kind() != KindArray {
+		t.Fatalf("got kind %d, want Array", val.Kind())
 	}
-	if len(arr) != 2 {
-		t.Errorf("array length = %d, want 2", len(arr))
+	if len(val.Values()) != 2 {
+		t.Errorf("array length = %d, want 2", len(val.Values()))
 	}
 }
 
@@ -135,12 +126,11 @@ func TestParseEmptyArray(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Parse error: %v", err)
 	}
-	arr, ok := val.(Array)
-	if !ok {
-		t.Fatalf("got %T, want Array", val)
+	if val.Kind() != KindArray {
+		t.Fatalf("got kind %d, want Array", val.Kind())
 	}
-	if len(arr) != 0 {
-		t.Errorf("array length = %d, want 0", len(arr))
+	if len(val.Values()) != 0 {
+		t.Errorf("array length = %d, want 0", len(val.Values()))
 	}
 }
 
@@ -179,7 +169,7 @@ func TestMakeBulk(t *testing.T) {
 }
 
 func TestMakeMultiBulk(t *testing.T) {
-	result := MakeMultiBulk([]Value{Bulk("message"), Bulk("mychannel"), Bulk("hello")})
+	result := MakeMultiBulk([]Value{NewBulkString("message"), NewBulkString("mychannel"), NewBulkString("hello")})
 	if len(result) == 0 {
 		t.Error("MakeMultiBulk returned empty")
 	}
@@ -190,11 +180,11 @@ func TestToBytes(t *testing.T) {
 		input    Value
 		expected string
 	}{
-		{nil, "$-1\r\n"},
-		{Status("OK"), "+OK\r\n"},
-		{Int(42), ":42\r\n"},
-		{Error{Message: "ERR"}, "-ERR\r\n"},
-		{Bulk("test"), "$4\r\ntest\r\n"},
+		{NewNull(), "$-1\r\n"},
+		{NewStatus("OK"), "+OK\r\n"},
+		{NewInt(42), ":42\r\n"},
+		{NewError("ERR"), "-ERR\r\n"},
+		{NewBulkString("test"), "$4\r\ntest\r\n"},
 	}
 
 	for _, tt := range tests {

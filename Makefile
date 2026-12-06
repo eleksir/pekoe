@@ -12,10 +12,11 @@ PLATFORMS := linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 fre
 # - If no git repo: version is "unknown"
 # Can be overridden via command line: make build VERSION=1.2.3
 
-# Check if .git exists
-GIT_EXISTS := $(shell test -d .git && echo yes || echo no)
+# Check whether we are inside a git work tree (a linked worktree has a .git
+# file, not a directory, so ask git rather than testing for .git).
+GIT_EXISTS := $(shell git rev-parse --is-inside-work-tree 2>/dev/null)
 
-ifeq ($(GIT_EXISTS),yes)
+ifeq ($(GIT_EXISTS),true)
     # Git repo exists
     GIT_DESCRIBE := $(shell git describe --tags --abbrev=0 2>/dev/null)
     
@@ -27,41 +28,67 @@ ifeq ($(GIT_EXISTS),yes)
         _VERSION := $(shell echo "$(GIT_DESCRIBE)" | sed 's/^v//')
     else
         # No tag - use 0.0 + git hash
-        GIT_HASH := $(shell git rev-parse --short=HEAD 2>/dev/null | cut -c1-5)
+        GIT_HASH := $(shell git rev-parse --short=5 HEAD 2>/dev/null)
         _VERSION := 0.0-$(GIT_HASH)
     endif
+
+    # Build-time git identity for INFO redis_git_sha1 / redis_git_dirty:
+    # 8 hex digits like Redis' `git show-ref --head --hash=8`, and a 0/1 dirty
+    # flag (`server.c:6426-6427` renders >0 as 1).
+    GIT_SHA1 := $(shell git rev-parse --short=8 HEAD 2>/dev/null || echo 00000000)
+    GIT_DIRTY := $(shell git diff --quiet 2>/dev/null && echo 0 || echo 1)
 else
-    # No git repo - use unknown
+    # No git repo - use the no-git shape
     _VERSION := unknown
+    GIT_SHA1 := 00000000
+    GIT_DIRTY := 0
 endif
 
 VERSION_STRING := $(_VERSION)
 
 # Build flags
-LDFLAGS := -s -w -X main.version=$(VERSION_STRING) -X github.com/eleksir/pekoe/internal/server.Version=$(VERSION_STRING)
+LDFLAGS := -s -w -X main.version=$(VERSION_STRING) -X github.com/eleksir/pekoe/internal/server.Version=$(VERSION_STRING) -X github.com/eleksir/pekoe/internal/server.GitSHA1=$(GIT_SHA1) -X github.com/eleksir/pekoe/internal/server.GitDirty=$(GIT_DIRTY)
 
 .PHONY: all
 all: clean build
 
 .PHONY: build
 build:
-	$(GO) build -ldflags "$(LDFLAGS)" -trimpath -o $(BINARY_NAME) ./cmd/pekoe
+	CGO_ENABLED=0 $(GO) build -ldflags "$(LDFLAGS)" -trimpath -o $(BINARY_NAME) ./cmd/pekoe
 
 .PHONY: test
 test:
 	$(GO) test -v -race ./...
 
+# Fuzz targets. `make fuzz` runs every Fuzz* target in the module once for a
+# bounded time; override the budget with FUZZTIME (e.g. FUZZTIME=1m).
+FUZZTIME ?= 10s
+
+.PHONY: fuzz
+fuzz:
+	@set -e; \
+	for pkg in ./internal/protocol ./internal/glob ./internal/server ./internal/pubsub ./internal/config ./internal/logger; do \
+		for tgt in $$($(GO) test $$pkg -list '^Fuzz' 2>/dev/null | grep '^Fuzz'); do \
+			echo "== fuzz $$pkg::$$tgt ($(FUZZTIME))"; \
+			$(GO) test $$pkg -run '^$$' -fuzz "^$$tgt$$" -fuzztime $(FUZZTIME); \
+		done; \
+	done
+
+.PHONY: fuzz-long
+fuzz-long:
+	$(MAKE) fuzz FUZZTIME=2m
+
 .PHONY: clean
 clean:
-	-rm -f $(BINARY_NAME) $(BINARY_NAME).exe
+	-rm -f $(BINARY_NAME) $(BINARY_NAME).exe $(BINARY_NAME)-*
 
 .PHONY: build-all
 build-all: clean
-	@for plt in $(PLATFORMS); do \
+	@set -e; for plt in $(PLATFORMS); do \
 		os=$${plt%%/*}; \
 		arch=$${plt##*/}; \
 		echo "Building $(BINARY_NAME)-$$os-$$arch"; \
-		GOOS=$$os GOARCH=$$arch $(GO) build -ldflags "$(LDFLAGS)" -o $(BINARY_NAME)-$$os-$$arch ./cmd/pekoe; \
+		GOOS=$$os GOARCH=$$arch CGO_ENABLED=0 $(GO) build -ldflags "$(LDFLAGS)" -o $(BINARY_NAME)-$$os-$$arch ./cmd/pekoe; \
 	done
 
 .PHONY: lint
@@ -87,6 +114,8 @@ help:
 	@echo "  all        - Clean and build (default)"
 	@echo "  build      - Build the binary"
 	@echo "  test       - Run tests with race detection"
+	@echo "  fuzz       - Run every fuzz target for FUZZTIME (default 10s)"
+	@echo "  fuzz-long  - Run every fuzz target for 2m each"
 	@echo "  clean      - Remove built binaries"
 	@echo "  build-all  - Cross-compile for all platforms"
 	@echo "  lint       - Run linters"
@@ -97,6 +126,7 @@ help:
 	@echo "Variables:"
 	@echo "  VERSION    - Version string (e.g., 1.2.3). Overrides git tag."
 	@echo "                Default: git tag or 0 if no tags"
+	@echo "  FUZZTIME   - Per-target fuzz budget (e.g., 30s, 2m). Default: 10s"
 	@echo ""
 	@echo "Current version: $(VERSION_STRING)"
 	@echo ""

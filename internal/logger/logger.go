@@ -28,7 +28,12 @@ var (
 	logPath      string
 	pid          int
 	mu           sync.Once
-	loggerMu     sync.Mutex // Protects logger and logFile
+	// loggerMu protects logger and logFile. Writers are SetOutput/Reopen
+	// (log rotation runs on a signal goroutine); every log call reads
+	// `logger` under the read lock, so rotation cannot race live logging
+	// (B3). currentLevel is startup-only configuration (SetLevel from
+	// config load, before any connection goroutine starts).
+	loggerMu sync.RWMutex
 )
 
 // initPID gets the process ID for log messages
@@ -130,41 +135,46 @@ func SetLevel(level string) {
 	}
 }
 
+// logf renders and emits one message at the given severity. The read lock is
+// held across Println so a concurrent Reopen/SetOutput cannot close the file
+// between reading `logger` and writing the line (B3 residual); concurrent
+// loggers still share the read lock.
+func logf(name string, format string, v ...any) {
+	loggerMu.RLock()
+	defer loggerMu.RUnlock()
+	logger.Println(formatLog(name, fmt.Sprintf(format, v...)))
+}
+
 // Debug logs a message at debug level. Uses fmt.Sprintf formatting.
 func Debug(format string, v ...any) {
 	if currentLevel <= LevelDebug {
-		msg := fmt.Sprintf(format, v...)
-		logger.Println(formatLog("DEBUG", msg))
+		logf("DEBUG", format, v...)
 	}
 }
 
 // Info logs a message at info level. Uses fmt.Sprintf formatting.
 func Info(format string, v ...any) {
 	if currentLevel <= LevelInfo {
-		msg := fmt.Sprintf(format, v...)
-		logger.Println(formatLog("INFO", msg))
+		logf("INFO", format, v...)
 	}
 }
 
 // Warn logs a message at warning level. Uses fmt.Sprintf formatting.
 func Warn(format string, v ...any) {
 	if currentLevel <= LevelWarn {
-		msg := fmt.Sprintf(format, v...)
-		logger.Println(formatLog("WARN", msg))
+		logf("WARN", format, v...)
 	}
 }
 
 // Error logs a message at error level. Uses fmt.Sprintf formatting.
 func Error(format string, v ...any) {
 	if currentLevel <= LevelError {
-		msg := fmt.Sprintf(format, v...)
-		logger.Println(formatLog("ERROR", msg))
+		logf("ERROR", format, v...)
 	}
 }
 
 // Fatal logs a message at critical level and terminates the process with exit code 1.
 func Fatal(format string, v ...any) {
-	msg := fmt.Sprintf(format, v...)
-	logger.Println(formatLog("CRITICAL", msg))
+	logf("CRITICAL", format, v...)
 	os.Exit(1)
 }

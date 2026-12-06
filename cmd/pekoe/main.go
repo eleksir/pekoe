@@ -40,11 +40,10 @@ func main() {
 		logger.Fatal("Failed to load config from %s: %v", path, err)
 	}
 
-	logger.Info("Configuration loaded from %s: %s", path, cfg.Addr())
+	logger.Info("Configuration loaded from %s listeners=%d", path, len(cfg.EffectiveListeners()))
 
 	// Create pubsub hub - the core of our pub/sub system
 	hub := pubsub.NewHub()
-	logger.Info("PubSub hub initialized")
 
 	// Create and start the server
 	srv := server.New(cfg, hub)

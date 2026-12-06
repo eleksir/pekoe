@@ -1,0 +1,27 @@
+{
+  "listeners": [
+    {
+      "bind": "0.0.0.0",
+      "port": 6380,
+      "max_clients": 5000,
+      "user": "default",
+      "password": "change-me",
+      "encryption": {
+        "cert": "/etc/pekoe/server-cert.pem",
+        "key": "/etc/pekoe/server-key.pem",
+        "ca": "/etc/pekoe/clients-ca.pem",
+        "protocol": "tls-1.3",
+        "ciphers": [],
+        "insecure": false,
+        "client_insecure": false
+      }
+    }
+  ],
+  "read_timeout": 0,
+  "write_timeout": 0,
+  "max_message_bytes": 536870912,
+  "log_level": "info",
+  "log_file": "",
+  "pid_file": "",
+  "shutdown_timeout": 30
+}
